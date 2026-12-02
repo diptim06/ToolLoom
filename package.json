@@ -3,6 +3,7 @@
   "displayName": "Toolloom",
   "description": "Convert existing libraries into AI-ready MCP tools.",
   "version": "0.0.1",
+  "publisher": "DiptiMishra",
   "engines": {
     "vscode": "^1.90.0"
   },
@@ -16,6 +17,14 @@
       {
         "command": "toolloom.start",
         "title": "Toolloom: Convert Package to MCP"
+      },
+      {
+        "command": "toolloom.copyConfig",
+        "title": "Toolloom: Copy MCP Client Config"
+      },
+      {
+        "command": "toolloom.removePackage",
+        "title": "Toolloom: Remove Configured Package"
       }
     ]
   },
@@ -27,9 +36,10 @@
   "devDependencies": {
     "@types/node": "^20.14.9",
     "@types/vscode": "^1.90.0",
-    "typescript": "^5.5.2"
+    "@vscode/vsce": "^4.1.1"
   },
   "dependencies": {
-    "tar": "^7.5.23"
+    "tar": "^7.5.23",
+    "typescript": "^5.5.2"
   }
 }

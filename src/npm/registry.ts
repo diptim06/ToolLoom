@@ -60,6 +60,88 @@ function compareSemver(a: string, b: string): number {
 }
 
 /**
+ * Parses a package specifier into a validated, normalized package name and an optional version/tag.
+ * Supports unscoped ("lodash", "lodash@4.17.21") and scoped ("@scope/pkg", "@scope/pkg@1.2.3") inputs.
+ */
+export function parsePackageSpec(input: string): { name: string; version?: string } {
+  const trimmed = input.trim();
+  if (!trimmed) {
+    throw new Error('Package name cannot be empty.');
+  }
+
+  let rawName: string;
+  let rawVersion: string | undefined;
+
+  if (trimmed.startsWith('@')) {
+    const slashIndex = trimmed.indexOf('/');
+    if (slashIndex === -1) {
+      // Let normalizeAndValidatePackageName produce the canonical scoped error
+      return { name: normalizeAndValidatePackageName(trimmed) };
+    }
+    const atIndex = trimmed.indexOf('@', slashIndex + 1);
+    if (atIndex !== -1) {
+      rawName = trimmed.slice(0, atIndex);
+      rawVersion = trimmed.slice(atIndex + 1).trim();
+      if (!rawVersion) {
+        throw new Error(`Package version cannot be empty in "${input}".`);
+      }
+    } else {
+      rawName = trimmed;
+    }
+  } else {
+    const atIndex = trimmed.indexOf('@');
+    if (atIndex !== -1) {
+      rawName = trimmed.slice(0, atIndex);
+      rawVersion = trimmed.slice(atIndex + 1).trim();
+      if (!rawVersion) {
+        throw new Error(`Package version cannot be empty in "${input}".`);
+      }
+    } else {
+      rawName = trimmed;
+    }
+  }
+
+  const name = normalizeAndValidatePackageName(rawName);
+  return rawVersion !== undefined ? { name, version: rawVersion } : { name };
+}
+
+/**
+ * Resolves a specific requested version/dist-tag from packument metadata,
+ * or falls back to the latest stable version when no version is specified.
+ */
+export function resolvePackageVersion(
+  packument: Packument,
+  requestedVersion?: string
+): { version: string; data: PackageVersionData } {
+  if (!requestedVersion || !requestedVersion.trim()) {
+    return resolveLatestStableVersion(packument);
+  }
+
+  const target = requestedVersion.trim();
+  const versions = packument.versions || {};
+
+  if (Object.prototype.hasOwnProperty.call(versions, target)) {
+    return {
+      version: target,
+      data: versions[target],
+    };
+  }
+
+  const distTags = packument['dist-tags'] || {};
+  if (Object.prototype.hasOwnProperty.call(distTags, target)) {
+    const taggedVersion = distTags[target];
+    if (Object.prototype.hasOwnProperty.call(versions, taggedVersion)) {
+      return {
+        version: taggedVersion,
+        data: versions[taggedVersion],
+      };
+    }
+  }
+
+  throw new Error(`Version "${target}" not found for package "${packument.name}".`);
+}
+
+/**
  * Resolves the latest stable version from packument versions.
  * Avoids prerelease versions (containing hyphens) by default.
  */

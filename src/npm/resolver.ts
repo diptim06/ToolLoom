@@ -1,12 +1,17 @@
 import * as path from 'path';
 import { WorkspaceManager } from './workspace';
-import { fetchPackageMetadata, resolveLatestStableVersion } from './registry';
+import {
+  fetchPackageMetadata,
+  parsePackageSpec,
+  resolvePackageVersion,
+} from './registry';
 import { downloadTarball } from './downloader';
 import { extractTarball } from './extractor';
 import { ResolvedPackageInfo, SafetyLimits, DEFAULT_SAFETY_LIMITS } from './types';
 
 export interface ResolveOptions {
   packageName: string;
+  version?: string;
   signal?: AbortSignal;
   onProgress?: (step: string) => void;
   limits?: SafetyLimits;
@@ -20,18 +25,31 @@ export async function resolveAndDownloadPackage(
   workspaceManager: WorkspaceManager,
   options: ResolveOptions
 ): Promise<ResolvedPackageInfo> {
-  const { packageName, signal, onProgress, limits = DEFAULT_SAFETY_LIMITS } = options;
+  const { packageName, version: explicitVersion, signal, onProgress, limits = DEFAULT_SAFETY_LIMITS } = options;
+
+  const parsedSpec = parsePackageSpec(packageName);
+  const trimmedExplicit = explicitVersion?.trim() || undefined;
+  if (parsedSpec.version && trimmedExplicit && parsedSpec.version !== trimmedExplicit) {
+    throw new Error(
+      `Conflicting versions specified for "${parsedSpec.name}": "${parsedSpec.version}" and "${trimmedExplicit}".`
+    );
+  }
+  const targetVersion = trimmedExplicit ?? parsedSpec.version;
 
   let tempWorkspacePath: string | null = null;
 
   try {
     // Step 1: Query npm registry for metadata
-    onProgress?.(`Querying npm registry for "${packageName}"...`);
-    const packument = await fetchPackageMetadata(packageName, signal, limits.networkTimeoutMs);
+    onProgress?.(`Querying npm registry for "${parsedSpec.name}"...`);
+    const packument = await fetchPackageMetadata(parsedSpec.name, signal, limits.networkTimeoutMs);
 
-    // Step 2: Resolve latest stable version
-    onProgress?.('Resolving latest stable version...');
-    const { version, data: versionData } = resolveLatestStableVersion(packument);
+    // Step 2: Resolve requested or latest stable version
+    onProgress?.(
+      targetVersion
+        ? `Resolving version "${targetVersion}"...`
+        : 'Resolving latest stable version...'
+    );
+    const { version, data: versionData } = resolvePackageVersion(packument, targetVersion);
 
     const tarballUrl = versionData.dist?.tarball;
     if (!tarballUrl) {

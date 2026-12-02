@@ -57,6 +57,7 @@ export async function extractTarball(
   let extractionError: Error | null = null;
   let unpackStream: (tar.Unpack & { abort?: (err: Error) => void }) | null = null;
   let readStream: fs.ReadStream | null = null;
+  const activeEntries = new Set<tar.ReadEntry>();
 
   try {
     readStream = fs.createReadStream(tarballPath);
@@ -66,10 +67,18 @@ export async function extractTarball(
         extractionError = err;
       }
       if (readStream) {
+        if (unpackStream) {
+          readStream.unpipe(unpackStream as unknown as NodeJS.WritableStream);
+        }
         readStream.destroy();
       }
       if (unpackStream && typeof unpackStream.abort === 'function') {
         unpackStream.abort(err);
+      }
+      // End any in-flight ReadEntry streams so node-tar's internal WriteStreams
+      // flush, close their file descriptors, and decrement pending write counts.
+      for (const entry of activeEntries) {
+        entry.end();
       }
     };
 
@@ -169,6 +178,16 @@ export async function extractTarball(
       },
     }) as tar.Unpack & { abort?: (err: Error) => void };
 
+    unpackStream.on('entry', (entry: tar.ReadEntry) => {
+      activeEntries.add(entry);
+      const cleanupEntry = () => {
+        activeEntries.delete(entry);
+      };
+      entry.on('end', cleanupEntry);
+      entry.on('close', cleanupEntry);
+      entry.on('error', cleanupEntry);
+    });
+
     const extractPromise = new Promise<void>((resolve, reject) => {
       unpackStream!.on('error', (err: unknown) => {
         if (signal?.aborted && !extractionError) {
@@ -184,7 +203,9 @@ export async function extractTarball(
         }
       });
       readStream!.on('error', (err: unknown) => {
-        reject(extractionError || err);
+        const error = err instanceof Error ? err : new Error(String(err));
+        abortTar(error);
+        reject(extractionError || error);
       });
     });
 
