@@ -23,6 +23,12 @@ async function runTests() {
       exports.multiArgs = function (a, b, c) {
         return a + b + (c || 0);
       };
+      exports.defaultTrailing = function (a = 10, b = 20) {
+        return { a, b, argc: arguments.length };
+      };
+      exports.middleOptional = function (first, middle, last) {
+        return { first, middle, last, argc: arguments.length };
+      };
       `
     );
     fs.writeFileSync(
@@ -90,6 +96,35 @@ async function runTests() {
               source: 'source-ast',
               confidence: 'inferred',
             },
+            {
+              symbolId: '.#defaultTrailing',
+              name: 'defaultTrailing',
+              exportName: 'defaultTrailing',
+              entryPoint: '.',
+              sourceFile: 'index.js',
+              parameters: [
+                { name: 'a', optional: true, rest: false, typeText: 'number', confidence: 'inferred' },
+                { name: 'b', optional: true, rest: false, typeText: 'number', confidence: 'inferred' },
+              ],
+              isAsync: false,
+              source: 'source-ast',
+              confidence: 'inferred',
+            },
+            {
+              symbolId: '.#middleOptional',
+              name: 'middleOptional',
+              exportName: 'middleOptional',
+              entryPoint: '.',
+              sourceFile: 'index.js',
+              parameters: [
+                { name: 'first', optional: false, rest: false, typeText: 'string', confidence: 'inferred' },
+                { name: 'middle', optional: true, rest: false, typeText: 'string', confidence: 'inferred' },
+                { name: 'last', optional: false, rest: false, typeText: 'string', confidence: 'inferred' },
+              ],
+              isAsync: false,
+              source: 'source-ast',
+              confidence: 'inferred',
+            },
           ],
           classes: [],
           values: [],
@@ -131,6 +166,39 @@ async function runTests() {
     assert.strictEqual(multiRes.isError, false);
     assert.strictEqual(multiRes.content[0].text, '35');
     console.log('PASS: multi-parameter function');
+
+    // 4. Multiple optional trailing parameters with JS defaults
+    const defAllRes = await executeToolCall(
+      { name: 'exec-test-pkg_defaultTrailing', arguments: {} },
+      registry,
+      { runtime, timeoutMs: 5000 }
+    );
+    assert.strictEqual(defAllRes.isError, false);
+    assert.deepStrictEqual(JSON.parse(defAllRes.content[0].text), { a: 10, b: 20, argc: 0 });
+
+    const defOneRes = await executeToolCall(
+      { name: 'exec-test-pkg_defaultTrailing', arguments: { a: 99 } },
+      registry,
+      { runtime, timeoutMs: 5000 }
+    );
+    assert.strictEqual(defOneRes.isError, false);
+    assert.deepStrictEqual(JSON.parse(defOneRes.content[0].text), { a: 99, b: 20, argc: 1 });
+    console.log('PASS: multiple optional trailing parameters activated JS defaults');
+
+    // 5. Omitted optional middle parameter preserves positional alignment for later arg
+    const midRes = await executeToolCall(
+      { name: 'exec-test-pkg_middleOptional', arguments: { first: 'one', last: 'three' } },
+      registry,
+      { runtime, timeoutMs: 5000 }
+    );
+    assert.strictEqual(midRes.isError, false);
+    assert.deepStrictEqual(JSON.parse(midRes.content[0].text), {
+      first: 'one',
+      middle: null,
+      last: 'three',
+      argc: 3,
+    });
+    console.log('PASS: omitted middle parameter preserved positional alignment');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

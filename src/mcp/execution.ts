@@ -403,13 +403,19 @@ export async function executeToolCall(
   // 5. Prepare IPC execution payload and invoke in selected runtime
   const args = request.arguments || {};
   const params = tool.exportSignature.parameters;
+  const positionalArgs = params.map((p) => args[p.name]);
+  // Trim only trailing `undefined` values so JSON IPC does not convert them to `null`
+  // and bypass JavaScript default parameters, while preserving middle placeholders.
+  while (positionalArgs.length > 0 && positionalArgs[positionalArgs.length - 1] === undefined) {
+    positionalArgs.pop();
+  }
 
   const workerRequest: WorkerExecuteRequest = {
     type: 'execute',
     modulePath,
     exportName: tool.exportName,
     usePositional: true,
-    positionalArgs: params.map((p) => args[p.name]),
+    positionalArgs,
   };
 
   return runtime.execute(toolName, tool.packagePath, workerRequest, { timeoutMs, maxHeapMb });
