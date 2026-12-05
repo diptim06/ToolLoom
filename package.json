@@ -4,6 +4,11 @@
   "description": "Convert existing libraries into AI-ready MCP tools.",
   "version": "0.0.1",
   "publisher": "DiptiMishra",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/diptim06/ToolLoom"
+  },
   "engines": {
     "vscode": "^1.90.0"
   },
