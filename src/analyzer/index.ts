@@ -1,3 +1,4 @@
+import * as fs from 'fs';
 import * as path from 'path';
 import { ResolvedPackageInfo } from '../npm/types';
 import {
@@ -11,23 +12,39 @@ import {
   ModuleFormat,
   PackageApiAnalysis,
 } from './types';
-import { findDeclarationFiles } from './declaration-discovery';
+import {
+  DeclarationEntryPoint,
+  discoverDeclarationEntryPoints,
+  findDeclarationFiles,
+} from './declaration-discovery';
 import {
   DeclarationParseResult,
   parsePackageDeclarations,
 } from './declaration-parser';
-import { findSourceFiles } from './source-discovery';
+import {
+  discoverSourceEntryPoints,
+  findSourceFiles,
+  SourceEntryPoint,
+} from './source-discovery';
 import { parsePackageSources, SourceParseResult } from './source-parser';
 
 export * from './types';
-export { findDeclarationFiles } from './declaration-discovery';
+export {
+  DeclarationEntryPoint,
+  discoverDeclarationEntryPoints,
+  findDeclarationFiles,
+} from './declaration-discovery';
 export {
   DeclarationParseOptions,
   DeclarationParseResult,
   parseDeclarationFile,
   parsePackageDeclarations,
 } from './declaration-parser';
-export { findSourceFiles } from './source-discovery';
+export {
+  discoverSourceEntryPoints,
+  findSourceFiles,
+  SourceEntryPoint,
+} from './source-discovery';
 export {
   SourceParseOptions,
   SourceParseResult,
@@ -35,11 +52,19 @@ export {
   parseSourceFile,
 } from './source-parser';
 
+function safeRealpath(targetPath: string): string {
+  try {
+    return fs.realpathSync(targetPath);
+  } catch {
+    return path.resolve(targetPath);
+  }
+}
+
 function toSafeRelativePath(packagePath: string, candidatePath?: string): string | undefined {
   if (!candidatePath) {
     return undefined;
   }
-  const rel = path.relative(path.resolve(packagePath), path.resolve(candidatePath));
+  const rel = path.relative(safeRealpath(packagePath), safeRealpath(candidatePath));
   if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
     return undefined;
   }
@@ -48,33 +73,30 @@ function toSafeRelativePath(packagePath: string, candidatePath?: string): string
 
 function detectModuleFormat(
   packageJson: Record<string, unknown>,
-  runtimePath?: string
+  runtimePath?: string,
+  discoveredFormat?: ModuleFormat
 ): ModuleFormat {
-  const pkgType = typeof packageJson.type === 'string' ? packageJson.type : undefined;
-  const hasModuleField = typeof packageJson.module === 'string';
-  const exportsField = packageJson.exports;
-
-  let hasImport = false;
-  let hasRequire = false;
-  if (exportsField && typeof exportsField === 'object' && !Array.isArray(exportsField)) {
-    const root = (exportsField as Record<string, unknown>)['.'] ?? exportsField;
-    if (root && typeof root === 'object' && !Array.isArray(root)) {
-      const rootObj = root as Record<string, unknown>;
-      hasImport = 'import' in rootObj;
-      hasRequire = 'require' in rootObj;
-    }
+  if (discoveredFormat && discoveredFormat !== 'unknown') {
+    return discoveredFormat;
   }
-
-  if ((hasImport && hasRequire) || (hasModuleField && typeof packageJson.main === 'string')) {
-    return 'dual';
-  }
-  if (pkgType === 'module' || runtimePath?.endsWith('.mjs') || hasImport) {
-    return 'esm';
-  }
-  if (pkgType === 'commonjs' || runtimePath?.endsWith('.cjs') || hasRequire) {
+  const lowerPath = runtimePath?.toLowerCase();
+  if (lowerPath?.endsWith('.cjs')) {
     return 'cjs';
   }
-  if (runtimePath?.endsWith('.js')) {
+  if (lowerPath?.endsWith('.mjs')) {
+    return 'esm';
+  }
+
+  const pkgType = typeof packageJson.type === 'string' ? packageJson.type : undefined;
+  const hasModuleField = typeof packageJson.module === 'string';
+
+  if (hasModuleField && typeof packageJson.main === 'string') {
+    return 'dual';
+  }
+  if (pkgType === 'module') {
+    return 'esm';
+  }
+  if (pkgType === 'commonjs' || lowerPath?.endsWith('.js')) {
     return 'cjs';
   }
   return 'unknown';
@@ -96,7 +118,7 @@ function countConfidence(
 }
 
 /**
- * Merges declaration-first and source-AST parse results deterministically.
+ * Merges declaration-first and source-AST parse results deterministically for a single entry point.
  * Declaration-derived symbols take precedence over source-AST symbols for the same `symbolId`,
  * while source-only exports are preserved.
  */
@@ -167,134 +189,180 @@ function mergeEntryPointResults(
 }
 
 /**
- * Analyzes an extracted npm package by discovering and statically parsing its exported API surface.
+ * Analyzes an extracted npm package by discovering its public entry points (root and
+ * subpath exports) and statically parsing each entry point's reachable API surface.
  *
- * Prioritizes authoritative TypeScript declaration files (.d.ts) first, then supplements or falls
- * back to JavaScript/TypeScript source files (.ts, .js, .mjs, etc.).
- *
- * @param packageInfo The resolved package information produced by the npm pipeline.
- * @returns Structured PackageApiAnalysis containing entry points, discovered exports, warnings, and stats.
+ * Prioritizes authoritative TypeScript declaration files (.d.ts/.d.cts/.d.mts) first,
+ * then supplements or falls back to JavaScript/TypeScript source files.
  */
 export async function analyzePackage(
   packageInfo: ResolvedPackageInfo
 ): Promise<PackageApiAnalysis> {
+  const canonicalPackagePath = safeRealpath(packageInfo.packagePath);
   const warnings: AnalysisWarning[] = [];
-  const rootSubpath = '.';
 
-  let declarationCandidates: string[] = [];
-  let sourceCandidates: string[] = [];
-  let declarationResult: DeclarationParseResult | null = null;
-  let sourceResult: SourceParseResult | null = null;
+  let declEntryPoints: DeclarationEntryPoint[] = [];
+  let srcEntryPoints: SourceEntryPoint[] = [];
 
-  // 1. Run declaration-based analysis first
   try {
-    declarationCandidates = await findDeclarationFiles(
-      packageInfo.packagePath,
+    declEntryPoints = await discoverDeclarationEntryPoints(
+      canonicalPackagePath,
       packageInfo.packageJson
     );
-
-    if (declarationCandidates.length === 0) {
-      warnings.push({
-        code: 'MISSING_ENTRY_POINT',
-        message: `No TypeScript declaration files (.d.ts) were found for package "${packageInfo.name}@${packageInfo.version}".`,
-        entryPoint: rootSubpath,
-      });
-    } else {
-      declarationResult = await parsePackageDeclarations(
-        declarationCandidates,
-        packageInfo.packagePath,
-        { entryPoint: rootSubpath }
-      );
-      warnings.push(...declarationResult.warnings);
-
-      const declCount =
-        declarationResult.functions.length +
-        declarationResult.classes.length +
-        declarationResult.values.length;
-      if (declCount === 0) {
-        warnings.push({
-          code: 'MISSING_ENTRY_POINT',
-          message: `Candidate declaration files were found for "${packageInfo.name}@${packageInfo.version}", but no public API exports could be extracted.`,
-          entryPoint: rootSubpath,
-        });
-      }
-    }
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : String(err);
     warnings.push({
       code: 'PARSE_ERROR',
-      message: `Declaration analysis failed: ${message}`,
-      entryPoint: rootSubpath,
+      message: `Declaration entry-point discovery failed: ${message}`,
     });
   }
 
-  // 2. Run source-based analysis to supplement missing exports or act as fallback
   try {
-    sourceCandidates = await findSourceFiles(
-      packageInfo.packagePath,
+    srcEntryPoints = await discoverSourceEntryPoints(
+      canonicalPackagePath,
       packageInfo.packageJson
     );
-
-    if (sourceCandidates.length > 0) {
-      sourceResult = await parsePackageSources(
-        sourceCandidates,
-        packageInfo.packagePath,
-        { entryPoint: rootSubpath }
-      );
-      warnings.push(...sourceResult.warnings);
-    }
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : String(err);
     warnings.push({
       code: 'PARSE_ERROR',
-      message: `Source analysis failed: ${message}`,
-      entryPoint: rootSubpath,
+      message: `Source entry-point discovery failed: ${message}`,
     });
   }
 
-  const runtimePath = toSafeRelativePath(packageInfo.packagePath, sourceCandidates[0]);
-  const declarationPath = toSafeRelativePath(packageInfo.packagePath, declarationCandidates[0]);
-  const moduleFormat = detectModuleFormat(packageInfo.packageJson, runtimePath);
-
-  const entryPoint = mergeEntryPointResults(
-    rootSubpath,
-    moduleFormat,
-    runtimePath,
-    declarationPath,
-    declarationResult,
-    sourceResult
-  );
-
-  const totalExports =
-    entryPoint.functions.length +
-    entryPoint.classes.length +
-    entryPoint.values.length;
-
-  if (totalExports === 0 && warnings.length === 0) {
+  if (declEntryPoints.length === 0) {
     warnings.push({
       code: 'MISSING_ENTRY_POINT',
-      message: `No public API exports could be extracted from declaration or source files for "${packageInfo.name}@${packageInfo.version}".`,
-      entryPoint: rootSubpath,
+      message: `No TypeScript declaration entry points were found for package "${packageInfo.name}@${packageInfo.version}".`,
+      entryPoint: '.',
     });
   }
 
+  const declBySubpath = new Map<string, DeclarationEntryPoint>(
+    declEntryPoints.map((d) => [d.subpath, d])
+  );
+  const srcBySubpath = new Map<string, SourceEntryPoint>(
+    srcEntryPoints.map((s) => [s.subpath, s])
+  );
+
+  const orderedSubpaths: string[] = [];
+  const seenSubpaths = new Set<string>();
+  const addSubpath = (subpath: string) => {
+    if (!seenSubpaths.has(subpath)) {
+      seenSubpaths.add(subpath);
+      orderedSubpaths.push(subpath);
+    }
+  };
+
+  if (declBySubpath.has('.') || srcBySubpath.has('.')) {
+    addSubpath('.');
+  }
+  for (const d of declEntryPoints) addSubpath(d.subpath);
+  for (const s of srcEntryPoints) addSubpath(s.subpath);
+
+  const entryPoints: EntryPointAnalysis[] = [];
+  const sharedDeclarationCache = new Map<string, DeclarationParseResult>();
   const stats: AnalysisStats = {
-    filesAnalyzed:
-      (declarationResult?.filesAnalyzed ?? 0) + (sourceResult?.filesAnalyzed ?? 0),
+    filesAnalyzed: 0,
     confirmedSymbols: 0,
     inferredSymbols: 0,
     uncertainSymbols: 0,
   };
-  countConfidence(entryPoint.functions, stats);
-  countConfidence(entryPoint.classes, stats);
-  countConfidence(entryPoint.values, stats);
+
+  for (const subpath of orderedSubpaths) {
+    const declEp = declBySubpath.get(subpath);
+    const srcEp = srcBySubpath.get(subpath);
+
+    let declarationResult: DeclarationParseResult | null = null;
+    let sourceResult: SourceParseResult | null = null;
+
+    if (declEp) {
+      try {
+        declarationResult = await parsePackageDeclarations(
+          [declEp.declarationPath],
+          canonicalPackagePath,
+          { entryPoint: subpath, fileCache: sharedDeclarationCache }
+        );
+        warnings.push(...declarationResult.warnings);
+        stats.filesAnalyzed += declarationResult.filesAnalyzed;
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : String(err);
+        warnings.push({
+          code: 'PARSE_ERROR',
+          message: `Declaration analysis failed for "${subpath}": ${message}`,
+          entryPoint: subpath,
+        });
+      }
+    }
+
+    const declSymbolCount = declarationResult
+      ? declarationResult.functions.length +
+        declarationResult.classes.length +
+        declarationResult.values.length
+      : 0;
+    const needsSourceFallback = !declEp || !declarationResult || declSymbolCount === 0;
+
+    if (srcEp && needsSourceFallback) {
+      try {
+        sourceResult = await parsePackageSources(
+          [srcEp.runtimePath],
+          canonicalPackagePath,
+          { entryPoint: subpath }
+        );
+        warnings.push(...sourceResult.warnings);
+        stats.filesAnalyzed += sourceResult.filesAnalyzed;
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : String(err);
+        warnings.push({
+          code: 'PARSE_ERROR',
+          message: `Source analysis failed for "${subpath}": ${message}`,
+          entryPoint: subpath,
+        });
+      }
+    }
+
+    const runtimePath = toSafeRelativePath(canonicalPackagePath, srcEp?.runtimePath);
+    const declarationPath = toSafeRelativePath(canonicalPackagePath, declEp?.declarationPath);
+    const moduleFormat = detectModuleFormat(
+      packageInfo.packageJson,
+      runtimePath,
+      srcEp?.moduleFormat
+    );
+
+    const entryPoint = mergeEntryPointResults(
+      subpath,
+      moduleFormat,
+      runtimePath,
+      declarationPath,
+      declarationResult,
+      sourceResult
+    );
+
+    countConfidence(entryPoint.functions, stats);
+    countConfidence(entryPoint.classes, stats);
+    countConfidence(entryPoint.values, stats);
+    entryPoints.push(entryPoint);
+  }
+
+  const totalExports = entryPoints.reduce(
+    (sum, ep) => sum + ep.functions.length + ep.classes.length + ep.values.length,
+    0
+  );
+
+  if (totalExports === 0 && warnings.length === 0) {
+    warnings.push({
+      code: 'MISSING_ENTRY_POINT',
+      message: `No public API exports could be extracted from declaration or source entry points for "${packageInfo.name}@${packageInfo.version}".`,
+      entryPoint: '.',
+    });
+  }
 
   return {
     packageName: packageInfo.name,
     version: packageInfo.version,
     packageDescription: packageInfo.description,
     packagePath: packageInfo.packagePath,
-    entryPoints: [entryPoint],
+    entryPoints,
     warnings,
     stats,
   };

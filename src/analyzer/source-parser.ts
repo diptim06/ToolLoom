@@ -82,14 +82,25 @@ function extractJsDocText(comment: string | ts.NodeArray<ts.JSDocComment> | unde
   return undefined;
 }
 
+function normalizeJsDocParamName(rawName: string): { paramName: string; isBracketedText: boolean } {
+  const trimmed = rawName.trim();
+  const isBracketedText = trimmed.startsWith('[') && trimmed.endsWith(']');
+  const unwrapped = isBracketedText ? trimmed.slice(1, -1).trim() : trimmed;
+  const eqIdx = unwrapped.indexOf('=');
+  const paramName = (eqIdx >= 0 ? unwrapped.slice(0, eqIdx) : unwrapped).trim();
+  return { paramName, isBracketedText };
+}
+
 /**
- * Extracts JSDoc summary description and `@param` descriptions from an AST node if present.
+ * Extracts JSDoc summary description, `@param` descriptions, and bracketed optional
+ * parameter names from an AST node if present.
  */
 function extractJsDocInfo(
   node: ts.Node,
   sourceFile: ts.SourceFile
-): { description?: string; paramDescriptions: Map<string, string> } {
+): { description?: string; paramDescriptions: Map<string, string>; optionalParams: Set<string> } {
   const paramDescriptions = new Map<string, string>();
+  const optionalParams = new Set<string>();
   let description: string | undefined;
 
   const jsDocs = ts.getJSDocCommentsAndTags(node);
@@ -101,7 +112,17 @@ function extractJsDocInfo(
       if (doc.tags) {
         for (const tag of doc.tags) {
           if (ts.isJSDocParameterTag(tag)) {
-            const paramName = tag.name.getText(sourceFile);
+            const rawName = tag.name.getText(sourceFile);
+            const { paramName, isBracketedText } = normalizeJsDocParamName(rawName);
+            const typeNode = tag.typeExpression?.type;
+            const isJsDocOptional = Boolean(
+              tag.isBracketed ||
+                isBracketedText ||
+                (typeNode && (ts.isJSDocOptionalType(typeNode) || ts.isJSDocNullableType(typeNode)))
+            );
+            if (paramName && isJsDocOptional) {
+              optionalParams.add(paramName);
+            }
             const paramDesc = extractJsDocText(tag.comment);
             if (paramName && paramDesc && !paramDescriptions.has(paramName)) {
               paramDescriptions.set(paramName, paramDesc);
@@ -137,7 +158,7 @@ function extractJsDocInfo(
     }
   }
 
-  return { description, paramDescriptions };
+  return { description, paramDescriptions, optionalParams };
 }
 
 /**
@@ -164,10 +185,11 @@ function extractBindingNames(nameNode: ts.BindingName, sourceFile: ts.SourceFile
 function parseParameter(
   param: ts.ParameterDeclaration,
   sourceFile: ts.SourceFile,
-  paramDescriptions: Map<string, string>
+  paramDescriptions: Map<string, string>,
+  optionalParams: Set<string> = new Set()
 ): ParameterInfo {
   const name = param.name.getText(sourceFile);
-  const optional = Boolean(param.questionToken || param.initializer);
+  const optional = Boolean(param.questionToken || param.initializer || optionalParams.has(name));
   const rest = Boolean(param.dotDotDotToken);
   const typeText = param.type ? param.type.getText(sourceFile).trim() : undefined;
   const defaultValue = param.initializer ? param.initializer.getText(sourceFile).trim() : undefined;
@@ -190,12 +212,13 @@ function parseParameter(
 function extractFunctionDetails(
   fnNode: ts.FunctionDeclaration | ts.ArrowFunction | ts.FunctionExpression,
   sourceFile: ts.SourceFile,
-  paramDescriptions: Map<string, string>
+  paramDescriptions: Map<string, string>,
+  optionalParams: Set<string> = new Set()
 ): { parameters: ParameterInfo[]; returnType?: string; hasExplicitTypes: boolean; isAsync: boolean } {
   let hasExplicitTypes = false;
 
   const parameters = fnNode.parameters.map((p) => {
-    const parsed = parseParameter(p, sourceFile, paramDescriptions);
+    const parsed = parseParameter(p, sourceFile, paramDescriptions, optionalParams);
     if (parsed.typeText) {
       hasExplicitTypes = true;
     }
@@ -235,9 +258,9 @@ function extractClassDetails(
 
   for (const member of classNode.members) {
     if (ts.isConstructorDeclaration(member)) {
-      const { description, paramDescriptions } = extractJsDocInfo(member, sourceFile);
+      const { description, paramDescriptions, optionalParams } = extractJsDocInfo(member, sourceFile);
       const parameters = member.parameters.map((p) => {
-        const parsed = parseParameter(p, sourceFile, paramDescriptions);
+        const parsed = parseParameter(p, sourceFile, paramDescriptions, optionalParams);
         if (parsed.typeText) {
           hasExplicitTypes = true;
         }
@@ -259,11 +282,11 @@ function extractClassDetails(
       const methodName = member.name.getText(sourceFile);
       const isStatic = hasModifier(member, ts.SyntaxKind.StaticKeyword);
       const key = `${isStatic ? 'static:' : 'instance:'}${methodName}`;
-      const { description, paramDescriptions } = extractJsDocInfo(member, sourceFile);
+      const { description, paramDescriptions, optionalParams } = extractJsDocInfo(member, sourceFile);
       let methodHasExplicitTypes = false;
 
       const parameters = member.parameters.map((p) => {
-        const parsed = parseParameter(p, sourceFile, paramDescriptions);
+        const parsed = parseParameter(p, sourceFile, paramDescriptions, optionalParams);
         if (parsed.typeText) {
           methodHasExplicitTypes = true;
           hasExplicitTypes = true;
@@ -588,10 +611,17 @@ async function parseSourceFileInternal(
     exportName: string,
     expr: ts.Expression,
     description?: string,
-    fallbackConfidence: ConfidenceLevel = 'inferred'
+    fallbackConfidence: ConfidenceLevel = 'inferred',
+    docNode?: ts.Node
   ) => {
     if (ts.isArrowFunction(expr) || ts.isFunctionExpression(expr)) {
-      const fnDetails = extractFunctionDetails(expr, sourceFile, new Map());
+      const exprDoc = extractJsDocInfo(docNode ?? expr, sourceFile);
+      const fnDetails = extractFunctionDetails(
+        expr,
+        sourceFile,
+        exprDoc.paramDescriptions,
+        exprDoc.optionalParams
+      );
       addFunction({
         symbolId: makeSymbolId(entryPoint, exportName),
         name: exportName,
@@ -667,8 +697,8 @@ async function parseSourceFileInternal(
 
       if (declaredName) {
         const exportName = isDefault ? 'default' : declaredName;
-        const { description, paramDescriptions } = extractJsDocInfo(statement, sourceFile);
-        const fnDetails = extractFunctionDetails(statement, sourceFile, paramDescriptions);
+        const { description, paramDescriptions, optionalParams } = extractJsDocInfo(statement, sourceFile);
+        const fnDetails = extractFunctionDetails(statement, sourceFile, paramDescriptions, optionalParams);
 
         const fnRecord: ExportedFunction = {
           symbolId: makeSymbolId(entryPoint, exportName),
@@ -761,13 +791,17 @@ async function parseSourceFileInternal(
             declDoc.paramDescriptions.size > 0
               ? declDoc.paramDescriptions
               : statementDoc.paramDescriptions;
+          const optionalParams =
+            declDoc.optionalParams.size > 0
+              ? declDoc.optionalParams
+              : statementDoc.optionalParams;
           const symbolId = makeSymbolId(entryPoint, varName);
 
           if (
             decl.initializer &&
             (ts.isArrowFunction(decl.initializer) || ts.isFunctionExpression(decl.initializer))
           ) {
-            const fnDetails = extractFunctionDetails(decl.initializer, sourceFile, paramDescriptions);
+            const fnDetails = extractFunctionDetails(decl.initializer, sourceFile, paramDescriptions, optionalParams);
             const hasExplicitTypes = Boolean(decl.type) || fnDetails.hasExplicitTypes;
             const fnRecord: ExportedFunction = {
               symbolId,
@@ -788,7 +822,7 @@ async function parseSourceFileInternal(
             }
           } else if (decl.type && ts.isFunctionTypeNode(decl.type)) {
             const parameters = decl.type.parameters.map((p) =>
-              parseParameter(p, sourceFile, paramDescriptions)
+              parseParameter(p, sourceFile, paramDescriptions, optionalParams)
             );
             const returnType = decl.type.type.getText(sourceFile).trim();
             const fnRecord: ExportedFunction = {
@@ -1013,7 +1047,7 @@ async function parseSourceFileInternal(
     // 2.2 ES export default <expression>
     else if (ts.isExportAssignment(statement)) {
       const { description } = extractJsDocInfo(statement, sourceFile);
-      addExpressionExport('default', statement.expression, description, 'uncertain');
+      addExpressionExport('default', statement.expression, description, 'uncertain', statement);
     }
 
     // 2.3 CommonJS export patterns: module.exports = ... and exports.foo = ...
@@ -1103,7 +1137,7 @@ async function parseSourceFileInternal(
                 propName = prop.name.getText(sourceFile).replace(/['"]/g, '').trim();
               }
               const propDoc = extractJsDocInfo(prop, sourceFile).description;
-              addExpressionExport(propName, prop.initializer, propDoc, 'inferred');
+              addExpressionExport(propName, prop.initializer, propDoc, 'inferred', prop);
             }
           }
         } else if (
@@ -1112,7 +1146,7 @@ async function parseSourceFileInternal(
           ts.isClassExpression(right) ||
           ts.isIdentifier(right)
         ) {
-          addExpressionExport('default', right, statementDoc, 'inferred');
+          addExpressionExport('default', right, statementDoc, 'inferred', statement);
         }
       }
       // Pattern B: exports.foo = ... / module.exports.foo = ...
@@ -1120,7 +1154,7 @@ async function parseSourceFileInternal(
         const exportName = getCommonJsExportTargetName(left);
         if (exportName) {
           const propDoc = statementDoc || extractJsDocInfo(expr, sourceFile).description;
-          addExpressionExport(exportName, right, propDoc, 'inferred');
+          addExpressionExport(exportName, right, propDoc, 'inferred', statement);
         }
       }
     }

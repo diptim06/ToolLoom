@@ -14,12 +14,13 @@ import {
 } from './types';
 
 const DEFAULT_MAX_DEPTH = 10;
-const DEFAULT_MAX_FILES = 50;
+const DEFAULT_MAX_FILES = 150;
 
 export interface DeclarationParseOptions {
   entryPoint?: string;
   maxDepth?: number;
   maxFiles?: number;
+  fileCache?: Map<string, DeclarationParseResult>;
 }
 
 export interface DeclarationParseResult {
@@ -28,6 +29,8 @@ export interface DeclarationParseResult {
   values: ExportedValue[];
   warnings: AnalysisWarning[];
   filesAnalyzed: number;
+  /** Internal set of exported type-only symbol names (type aliases, interfaces, `export type`). */
+  exportedTypeNames?: Set<string>;
 }
 
 type LocalSymbolInfo =
@@ -78,14 +81,25 @@ function extractJsDocText(comment: string | ts.NodeArray<ts.JSDocComment> | unde
   return undefined;
 }
 
+function normalizeJsDocParamName(rawName: string): { paramName: string; isBracketedText: boolean } {
+  const trimmed = rawName.trim();
+  const isBracketedText = trimmed.startsWith('[') && trimmed.endsWith(']');
+  const unwrapped = isBracketedText ? trimmed.slice(1, -1).trim() : trimmed;
+  const eqIdx = unwrapped.indexOf('=');
+  const paramName = (eqIdx >= 0 ? unwrapped.slice(0, eqIdx) : unwrapped).trim();
+  return { paramName, isBracketedText };
+}
+
 /**
- * Extracts JSDoc summary description and `@param` descriptions from a node if present.
+ * Extracts JSDoc summary description, `@param` descriptions, and bracketed optional
+ * parameter names from a node if present.
  */
 function extractJsDocInfo(
   node: ts.Node,
   sourceFile: ts.SourceFile
-): { description?: string; paramDescriptions: Map<string, string> } {
+): { description?: string; paramDescriptions: Map<string, string>; optionalParams: Set<string> } {
   const paramDescriptions = new Map<string, string>();
+  const optionalParams = new Set<string>();
   let description: string | undefined;
 
   const jsDocs = ts.getJSDocCommentsAndTags(node);
@@ -97,7 +111,17 @@ function extractJsDocInfo(
       if (doc.tags) {
         for (const tag of doc.tags) {
           if (ts.isJSDocParameterTag(tag)) {
-            const paramName = tag.name.getText(sourceFile);
+            const rawName = tag.name.getText(sourceFile);
+            const { paramName, isBracketedText } = normalizeJsDocParamName(rawName);
+            const typeNode = tag.typeExpression?.type;
+            const isJsDocOptional = Boolean(
+              tag.isBracketed ||
+                isBracketedText ||
+                (typeNode && (ts.isJSDocOptionalType(typeNode) || ts.isJSDocNullableType(typeNode)))
+            );
+            if (paramName && isJsDocOptional) {
+              optionalParams.add(paramName);
+            }
             const paramDesc = extractJsDocText(tag.comment);
             if (paramName && paramDesc && !paramDescriptions.has(paramName)) {
               paramDescriptions.set(paramName, paramDesc);
@@ -134,7 +158,7 @@ function extractJsDocInfo(
     }
   }
 
-  return { description, paramDescriptions };
+  return { description, paramDescriptions, optionalParams };
 }
 
 /**
@@ -143,10 +167,11 @@ function extractJsDocInfo(
 function parseParameter(
   param: ts.ParameterDeclaration,
   sourceFile: ts.SourceFile,
-  paramDescriptions: Map<string, string>
+  paramDescriptions: Map<string, string>,
+  optionalParams: Set<string> = new Set()
 ): ParameterInfo {
   const name = param.name.getText(sourceFile);
-  const optional = Boolean(param.questionToken || param.initializer);
+  const optional = Boolean(param.questionToken || param.initializer || optionalParams.has(name));
   const rest = Boolean(param.dotDotDotToken);
   const typeText = param.type ? param.type.getText(sourceFile).trim() : undefined;
   const defaultValue = param.initializer ? param.initializer.getText(sourceFile).trim() : undefined;
@@ -174,9 +199,9 @@ function extractClassConstructors(
 
   for (const member of classNode.members) {
     if (ts.isConstructorDeclaration(member)) {
-      const { description, paramDescriptions } = extractJsDocInfo(member, sourceFile);
+      const { description, paramDescriptions, optionalParams } = extractJsDocInfo(member, sourceFile);
       const parameters = member.parameters.map((p) =>
-        parseParameter(p, sourceFile, paramDescriptions)
+        parseParameter(p, sourceFile, paramDescriptions, optionalParams)
       );
       signatures.push({
         parameters,
@@ -222,9 +247,9 @@ function extractClassMethods(
     const name = member.name.getText(sourceFile);
     const isStatic = hasModifier(member, ts.SyntaxKind.StaticKeyword);
     const key = `${isStatic ? 'static:' : 'instance:'}${name}`;
-    const { description, paramDescriptions } = extractJsDocInfo(member, sourceFile);
+    const { description, paramDescriptions, optionalParams } = extractJsDocInfo(member, sourceFile);
     const parameters = member.parameters.map((p) =>
-      parseParameter(p, sourceFile, paramDescriptions)
+      parseParameter(p, sourceFile, paramDescriptions, optionalParams)
     );
     const returnType = member.type ? member.type.getText(sourceFile).trim() : undefined;
     const isAsync = isAsyncSignature(member, returnType);
@@ -259,9 +284,15 @@ function extractClassMethods(
   return Array.from(methodsMap.values());
 }
 
+function isDeclarationFile(filePath: string): boolean {
+  const lower = filePath.toLowerCase();
+  return lower.endsWith('.d.ts') || lower.endsWith('.d.mts') || lower.endsWith('.d.cts');
+}
+
 /**
- * Resolves a relative declaration import/export specifier to an existing file path.
- * Skips non-relative external module specifiers and enforces packagePath containment.
+ * Resolves a relative declaration import/export specifier to an existing declaration file path.
+ * Prioritizes `.d.ts`/`.d.mts`/`.d.cts` candidates, maps `.js`/`.mjs`/`.cjs` specifiers to
+ * their corresponding declaration files, and enforces packagePath containment.
  */
 function resolveRelativeDeclarationPath(
   currentFilePath: string,
@@ -274,23 +305,40 @@ function resolveRelativeDeclarationPath(
 
   const baseDir = path.dirname(currentFilePath);
   const directPath = path.resolve(baseDir, moduleSpecifier);
+  const lower = directPath.toLowerCase();
+  const candidatesToTry: string[] = [];
 
-  const candidatesToTry = [
-    directPath,
-    `${directPath}.d.ts`,
-    `${directPath}.d.mts`,
-    `${directPath}.d.cts`,
-    path.join(directPath, 'index.d.ts'),
-    path.join(directPath, 'index.d.mts'),
-    path.join(directPath, 'index.d.cts'),
-  ];
+  if (isDeclarationFile(directPath)) {
+    candidatesToTry.push(directPath);
+  } else if (lower.endsWith('.cjs')) {
+    const stem = directPath.slice(0, -4);
+    candidatesToTry.push(`${stem}.d.cts`, `${stem}.d.ts`);
+  } else if (lower.endsWith('.mjs')) {
+    const stem = directPath.slice(0, -4);
+    candidatesToTry.push(`${stem}.d.mts`, `${stem}.d.ts`);
+  } else if (lower.endsWith('.js') || lower.endsWith('.jsx')) {
+    const stem = directPath.replace(/\.jsx?$/i, '');
+    candidatesToTry.push(`${stem}.d.ts`, `${stem}.d.mts`, `${stem}.d.cts`);
+  } else {
+    candidatesToTry.push(
+      `${directPath}.d.ts`,
+      `${directPath}.d.mts`,
+      `${directPath}.d.cts`,
+      path.join(directPath, 'index.d.ts'),
+      path.join(directPath, 'index.d.mts'),
+      path.join(directPath, 'index.d.cts')
+    );
+  }
 
   for (const candidate of candidatesToTry) {
+    if (!isDeclarationFile(candidate)) {
+      continue;
+    }
     if (fs.existsSync(candidate)) {
       try {
         if (fs.statSync(candidate).isFile()) {
           if (packagePath) {
-            const rel = path.relative(packagePath, candidate);
+            const rel = path.relative(safeRealpath(packagePath), safeRealpath(candidate));
             if (rel.startsWith('..') || path.isAbsolute(rel)) {
               return null;
             }
@@ -313,8 +361,16 @@ function formatFilePath(filePath: string, packagePath?: string): string {
   if (!packagePath) {
     return filePath;
   }
-  const rel = path.relative(packagePath, filePath);
+  const rel = path.relative(safeRealpath(packagePath), safeRealpath(filePath));
   return rel.startsWith('..') ? filePath : rel;
+}
+
+function safeRealpath(targetPath: string): string {
+  try {
+    return fs.realpathSync(targetPath);
+  } catch {
+    return path.resolve(targetPath);
+  }
 }
 
 function rebindClassSymbolId(cls: ExportedClass, entryPoint: string, exportName: string): ExportedClass {
@@ -324,50 +380,138 @@ function rebindClassSymbolId(cls: ExportedClass, entryPoint: string, exportName:
     symbolId: newSymbolId,
     exportName,
     entryPoint,
+    constructorParams: cls.constructorParams.map((p) => ({ ...p })),
+    ...(cls.constructorOverloads
+      ? {
+          constructorOverloads: cls.constructorOverloads.map((o) => ({
+            ...o,
+            parameters: o.parameters.map((p) => ({ ...p })),
+          })),
+        }
+      : {}),
     methods: cls.methods.map((m) => ({
       ...m,
       symbolId: `${newSymbolId}.${m.name}`,
+      parameters: m.parameters.map((p) => ({ ...p })),
+      ...(m.overloads
+        ? {
+            overloads: m.overloads.map((o) => ({
+              ...o,
+              parameters: o.parameters.map((p) => ({ ...p })),
+            })),
+          }
+        : {}),
     })),
   };
 }
 
-/**
- * Parses a single TypeScript declaration file (.d.ts, .d.mts, .d.cts) using the TypeScript
- * compiler AST, statically extracting exported functions, classes, methods, values, and re-exports.
- */
-export async function parseDeclarationFile(
+function cloneDeclarationResult(
+  result: DeclarationParseResult,
+  entryPoint: string,
+  filesAnalyzedOverride?: number
+): DeclarationParseResult {
+  return {
+    functions: result.functions.map((fn) => ({
+      ...fn,
+      symbolId: makeSymbolId(entryPoint, fn.exportName),
+      entryPoint,
+      parameters: fn.parameters.map((p) => ({ ...p })),
+      ...(fn.overloads
+        ? {
+            overloads: fn.overloads.map((o) => ({
+              ...o,
+              parameters: o.parameters.map((p) => ({ ...p })),
+            })),
+          }
+        : {}),
+    })),
+    classes: result.classes.map((cls) => rebindClassSymbolId(cls, entryPoint, cls.exportName)),
+    values: result.values.map((val) => ({
+      ...val,
+      symbolId: makeSymbolId(entryPoint, val.exportName),
+      entryPoint,
+    })),
+    warnings: filesAnalyzedOverride === 0 ? [] : result.warnings.map((w) => ({ ...w })),
+    filesAnalyzed: filesAnalyzedOverride ?? result.filesAnalyzed,
+    ...(result.exportedTypeNames
+      ? { exportedTypeNames: new Set(result.exportedTypeNames) }
+      : {}),
+  };
+}
+
+interface ParseDeclarationInternalResult {
+  result: DeclarationParseResult;
+  hasCycle: boolean;
+  hitLimit: boolean;
+}
+
+async function parseDeclarationFileInternal(
   filePath: string,
   packagePath?: string,
-  visitedFiles: Set<string> = new Set(),
+  activeStack: Set<string> = new Set(),
+  fileCache: Map<string, DeclarationParseResult> = new Map(),
   options: DeclarationParseOptions = {},
-  depth: number = 0
-): Promise<DeclarationParseResult> {
+  depth: number = 0,
+  entryVisitedFiles: Set<string> = new Set()
+): Promise<ParseDeclarationInternalResult> {
   const entryPoint = options.entryPoint ?? '.';
   const maxDepth = options.maxDepth ?? DEFAULT_MAX_DEPTH;
   const maxFiles = options.maxFiles ?? DEFAULT_MAX_FILES;
   const warnings: AnalysisWarning[] = [];
 
-  const canonicalPath = path.resolve(filePath);
-  if (visitedFiles.has(canonicalPath)) {
-    return { functions: [], classes: [], values: [], warnings, filesAnalyzed: 0 };
+  const canonicalPath = safeRealpath(filePath);
+  if (!isDeclarationFile(canonicalPath)) {
+    return {
+      result: { functions: [], classes: [], values: [], warnings, filesAnalyzed: 0 },
+      hasCycle: false,
+      hitLimit: false,
+    };
   }
-  if (depth > maxDepth || visitedFiles.size >= maxFiles) {
+  if (activeStack.has(canonicalPath)) {
+    return {
+      result: { functions: [], classes: [], values: [], warnings, filesAnalyzed: 0 },
+      hasCycle: true,
+      hitLimit: false,
+    };
+  }
+  if (!entryVisitedFiles.has(canonicalPath) && (depth > maxDepth || entryVisitedFiles.size >= maxFiles)) {
     warnings.push({
       code: 'LIMIT_REACHED',
-      message: `Declaration traversal limit reached (depth=${depth}, files=${visitedFiles.size}).`,
+      message: `Declaration traversal limit reached (depth=${depth}, files=${entryVisitedFiles.size}).`,
       entryPoint,
       sourceFile: formatFilePath(canonicalPath, packagePath),
     });
-    return { functions: [], classes: [], values: [], warnings, filesAnalyzed: 0 };
+    return {
+      result: { functions: [], classes: [], values: [], warnings, filesAnalyzed: 0 },
+      hasCycle: false,
+      hitLimit: true,
+    };
   }
-  visitedFiles.add(canonicalPath);
+  entryVisitedFiles.add(canonicalPath);
+
+  if (fileCache.has(canonicalPath)) {
+    return {
+      result: cloneDeclarationResult(fileCache.get(canonicalPath)!, entryPoint, 0),
+      hasCycle: false,
+      hitLimit: false,
+    };
+  }
+  activeStack.add(canonicalPath);
 
   let sourceText: string;
   try {
     sourceText = await fs.promises.readFile(canonicalPath, 'utf8');
   } catch {
-    return { functions: [], classes: [], values: [], warnings, filesAnalyzed: 0 };
+    activeStack.delete(canonicalPath);
+    return {
+      result: { functions: [], classes: [], values: [], warnings, filesAnalyzed: 0 },
+      hasCycle: false,
+      hitLimit: false,
+    };
   }
+
+  let encounteredCycle = false;
+  let encounteredLimit = false;
 
   const sourceFile = ts.createSourceFile(
     canonicalPath,
@@ -380,6 +524,8 @@ export async function parseDeclarationFile(
   const classesMap = new Map<string, ExportedClass>();
   const valuesMap = new Map<string, ExportedValue>();
   const localSymbols = new Map<string, LocalSymbolInfo>();
+  const localTypeNames = new Set<string>();
+  const exportedTypeNames = new Set<string>();
   const isModule = ts.isExternalModule(sourceFile);
   const formattedPath = formatFilePath(canonicalPath, packagePath);
   const source: AnalysisSource = 'declaration';
@@ -429,9 +575,9 @@ export async function parseDeclarationFile(
 
       if (declaredName) {
         const exportName = isDefault ? 'default' : declaredName;
-        const { description, paramDescriptions } = extractJsDocInfo(statement, sourceFile);
+        const { description, paramDescriptions, optionalParams } = extractJsDocInfo(statement, sourceFile);
         const parameters = statement.parameters.map((p) =>
-          parseParameter(p, sourceFile, paramDescriptions)
+          parseParameter(p, sourceFile, paramDescriptions, optionalParams)
         );
         const returnType = statement.type ? statement.type.getText(sourceFile).trim() : undefined;
         const isAsync = isAsyncSignature(statement, returnType);
@@ -528,10 +674,14 @@ export async function parseDeclarationFile(
           declDoc.paramDescriptions.size > 0
             ? declDoc.paramDescriptions
             : statementDoc.paramDescriptions;
+        const optionalParams =
+          declDoc.optionalParams.size > 0
+            ? declDoc.optionalParams
+            : statementDoc.optionalParams;
 
         if (decl.type && ts.isFunctionTypeNode(decl.type)) {
           const parameters = decl.type.parameters.map((p) =>
-            parseParameter(p, sourceFile, paramDescriptions)
+            parseParameter(p, sourceFile, paramDescriptions, optionalParams)
           );
           const returnType = decl.type.type.getText(sourceFile).trim();
           const fnRecord: ExportedFunction = {
@@ -571,6 +721,54 @@ export async function parseDeclarationFile(
         }
       }
     }
+
+    // 3b. Type aliases and interfaces (tracked separately so type-only re-exports are recognized)
+    else if (ts.isTypeAliasDeclaration(statement) || ts.isInterfaceDeclaration(statement)) {
+      const typeName = statement.name.getText(sourceFile);
+      localTypeNames.add(typeName);
+      if (hasModifier(statement, ts.SyntaxKind.ExportKeyword) || !isModule) {
+        exportedTypeNames.add(typeName);
+      }
+    }
+
+    // 3c. Namespace imports: import * as ns from './module'
+    else if (
+      ts.isImportDeclaration(statement) &&
+      statement.importClause?.namedBindings &&
+      ts.isNamespaceImport(statement.importClause.namedBindings)
+    ) {
+      const nsName = statement.importClause.namedBindings.name.getText(sourceFile);
+      const moduleSpecifier = statement.moduleSpecifier
+        ? statement.moduleSpecifier.getText(sourceFile).replace(/['"]/g, '').trim()
+        : null;
+      const isRelative = Boolean(moduleSpecifier?.startsWith('.'));
+      const resolvedTarget = moduleSpecifier
+        ? resolveRelativeDeclarationPath(canonicalPath, moduleSpecifier, packagePath)
+        : null;
+
+      if (isRelative && !resolvedTarget) {
+        warnings.push({
+          code: 'UNRESOLVED_REEXPORT',
+          message: `Namespace import "${nsName}" target "${moduleSpecifier}" could not be resolved within package boundary.`,
+          entryPoint,
+          sourceFile: formattedPath,
+        });
+      } else if (!localSymbols.has(nsName)) {
+        localSymbols.set(nsName, {
+          kind: 'value',
+          data: {
+            symbolId: makeSymbolId(entryPoint, nsName),
+            name: nsName,
+            exportName: nsName,
+            entryPoint,
+            sourceFile: resolvedTarget ? formatFilePath(resolvedTarget, packagePath) : formattedPath,
+            typeText: 'namespace',
+            source,
+            confidence: 'confirmed',
+          },
+        });
+      }
+    }
   }
 
   // Second pass: handle export clauses, re-exports, and export assignments
@@ -581,22 +779,66 @@ export async function parseDeclarationFile(
         ? statement.moduleSpecifier.getText(sourceFile).replace(/['"]/g, '').trim()
         : null;
 
+      // Explicit `export type { ... }` statement: record all exported names as type-only
+      // without creating runtime exports or UNRESOLVED_REEXPORT warnings.
+      if (statement.isTypeOnly && statement.exportClause && ts.isNamedExports(statement.exportClause)) {
+        for (const specifier of statement.exportClause.elements) {
+          exportedTypeNames.add(specifier.name.getText(sourceFile));
+        }
+        continue;
+      }
+
       // Case A: Re-export from relative module
       if (moduleSpecifier) {
         const resolvedTarget = resolveRelativeDeclarationPath(canonicalPath, moduleSpecifier, packagePath);
         if (resolvedTarget) {
-          const reExported = await parseDeclarationFile(
+          // Namespace re-export (`export * as ns from './module'`): record as a confirmed
+          // namespace ExportedValue without recursively parsing the target module.
+          if (statement.exportClause && ts.isNamespaceExport(statement.exportClause)) {
+            const nsName = statement.exportClause.name.getText(sourceFile);
+            const { description } = extractJsDocInfo(statement, sourceFile);
+            addValue({
+              symbolId: makeSymbolId(entryPoint, nsName),
+              name: nsName,
+              exportName: nsName,
+              entryPoint,
+              sourceFile: formatFilePath(resolvedTarget, packagePath),
+              typeText: 'namespace',
+              ...(description ? { description } : {}),
+              source,
+              confidence: 'confirmed',
+            });
+            continue;
+          }
+
+          const reExportInternal = await parseDeclarationFileInternal(
             resolvedTarget,
             packagePath,
-            visitedFiles,
+            activeStack,
+            fileCache,
             options,
-            depth + 1
+            depth + 1,
+            entryVisitedFiles
           );
+          if (reExportInternal.hasCycle) {
+            encounteredCycle = true;
+          }
+          if (reExportInternal.hitLimit) {
+            encounteredLimit = true;
+          }
+          const reExported = reExportInternal.result;
           filesAnalyzed += reExported.filesAnalyzed;
           warnings.push(...reExported.warnings);
 
-          if (!statement.exportClause) {
-            // export * from './module'
+          if (statement.isTypeOnly && !statement.exportClause) {
+            // `export type * from './module'`
+            if (reExported.exportedTypeNames) {
+              for (const tName of reExported.exportedTypeNames) {
+                exportedTypeNames.add(tName);
+              }
+            }
+          } else if (!statement.exportClause) {
+            // `export * from './module'`
             for (const fn of reExported.functions) {
               addFunction(fn);
             }
@@ -606,15 +848,27 @@ export async function parseDeclarationFile(
             for (const val of reExported.values) {
               addValue(val);
             }
+            if (reExported.exportedTypeNames) {
+              for (const tName of reExported.exportedTypeNames) {
+                exportedTypeNames.add(tName);
+              }
+            }
           } else if (ts.isNamedExports(statement.exportClause)) {
             const fnByName = new Map(reExported.functions.map((e) => [e.exportName, e]));
             const clsByName = new Map(reExported.classes.map((e) => [e.exportName, e]));
             const valByName = new Map(reExported.values.map((e) => [e.exportName, e]));
+            const reExportedTypes = reExported.exportedTypeNames;
 
             for (const specifier of statement.exportClause.elements) {
               const origName = (specifier.propertyName || specifier.name).getText(sourceFile);
               const exportedName = specifier.name.getText(sourceFile);
 
+              if (specifier.isTypeOnly) {
+                exportedTypeNames.add(exportedName);
+                continue;
+              }
+
+              // Check runtime declarations first to preserve declaration merging
               const matchedFn = fnByName.get(origName);
               const matchedCls = clsByName.get(origName);
               const matchedVal = valByName.get(origName);
@@ -635,6 +889,8 @@ export async function parseDeclarationFile(
                   exportName: exportedName,
                   entryPoint,
                 });
+              } else if (reExportedTypes?.has(origName)) {
+                exportedTypeNames.add(exportedName);
               } else {
                 const targetFile = formatFilePath(resolvedTarget, packagePath);
                 addValue({
@@ -669,6 +925,13 @@ export async function parseDeclarationFile(
         for (const specifier of statement.exportClause.elements) {
           const localName = (specifier.propertyName || specifier.name).getText(sourceFile);
           const exportedName = specifier.name.getText(sourceFile);
+
+          if (specifier.isTypeOnly) {
+            exportedTypeNames.add(exportedName);
+            continue;
+          }
+
+          // Check runtime declarations first to preserve declaration merging
           const localInfo = localSymbols.get(localName);
 
           if (localInfo?.kind === 'function') {
@@ -687,6 +950,8 @@ export async function parseDeclarationFile(
               exportName: exportedName,
               entryPoint,
             });
+          } else if (localTypeNames.has(localName)) {
+            exportedTypeNames.add(exportedName);
           } else {
             addValue({
               symbolId: makeSymbolId(entryPoint, exportedName),
@@ -753,13 +1018,45 @@ export async function parseDeclarationFile(
     }
   }
 
-  return {
+  activeStack.delete(canonicalPath);
+  const result: DeclarationParseResult = {
     functions: Array.from(functionsMap.values()),
     classes: Array.from(classesMap.values()),
     values: Array.from(valuesMap.values()),
     warnings,
     filesAnalyzed,
+    exportedTypeNames,
   };
+
+  if (!encounteredCycle && !encounteredLimit) {
+    fileCache.set(canonicalPath, cloneDeclarationResult(result, entryPoint));
+  }
+
+  return { result, hasCycle: encounteredCycle, hitLimit: encounteredLimit };
+}
+
+/**
+ * Parses a single TypeScript declaration file (.d.ts, .d.mts, .d.cts) using the TypeScript
+ * compiler AST, statically extracting exported functions, classes, methods, values, and re-exports.
+ */
+export async function parseDeclarationFile(
+  filePath: string,
+  packagePath?: string,
+  activeStack: Set<string> = new Set(),
+  options: DeclarationParseOptions = {},
+  depth: number = 0,
+  fileCache: Map<string, DeclarationParseResult> = options.fileCache ?? new Map()
+): Promise<DeclarationParseResult> {
+  const internal = await parseDeclarationFileInternal(
+    filePath,
+    packagePath,
+    activeStack,
+    fileCache,
+    options,
+    depth,
+    new Set<string>()
+  );
+  return internal.result;
 }
 
 /**
@@ -775,11 +1072,22 @@ export async function parsePackageDeclarations(
   const classesMap = new Map<string, ExportedClass>();
   const valuesMap = new Map<string, ExportedValue>();
   const warnings: AnalysisWarning[] = [];
-  const visitedFiles = new Set<string>();
+  const fileCache = options.fileCache ?? new Map<string, DeclarationParseResult>();
+  const entryVisitedFiles = new Set<string>();
   let filesAnalyzed = 0;
 
   for (const candidate of candidateFiles) {
-    const result = await parseDeclarationFile(candidate, packagePath, visitedFiles, options, 0);
+    const activeStack = new Set<string>();
+    const internal = await parseDeclarationFileInternal(
+      candidate,
+      packagePath,
+      activeStack,
+      fileCache,
+      options,
+      0,
+      entryVisitedFiles
+    );
+    const result = internal.result;
     filesAnalyzed += result.filesAnalyzed;
     warnings.push(...result.warnings);
 

@@ -1,220 +1,297 @@
 import * as fs from 'fs';
 import * as path from 'path';
 
-/** Directories to exclude when discovering TypeScript declaration files. */
-const IGNORED_DIRECTORY_NAMES = new Set([
-  'node_modules',
-  '.git',
-  'test',
-  'tests',
-  '__tests__',
-  'example',
-  'examples',
-  'coverage',
-  '.nyc_output',
-  'fixtures',
-  'fixture',
-  'spec',
-  'specs',
-  'docs',
-  'documentation',
-  'benchmarks',
-  'benchmark',
-]);
+const MAX_WILDCARD_ENTRIES = 50;
+const DECLARATION_EXTENSIONS = ['.d.ts', '.d.mts', '.d.cts'] as const;
+
+export interface DeclarationEntryPoint {
+  subpath: string;
+  declarationPath: string;
+}
+
+function safeRealpath(targetPath: string): string {
+  try {
+    return fs.realpathSync(targetPath);
+  } catch {
+    return path.resolve(targetPath);
+  }
+}
+
+function isWithinPackage(packagePath: string, candidatePath: string): boolean {
+  const canonicalPkg = safeRealpath(packagePath);
+  const canonicalCandidate = safeRealpath(candidatePath);
+  const rel = path.relative(canonicalPkg, canonicalCandidate);
+  return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+function isDeclarationFilePath(filePath: string): boolean {
+  const lower = filePath.toLowerCase();
+  return DECLARATION_EXTENSIONS.some((ext) => lower.endsWith(ext));
+}
 
 /**
- * Checks if a candidate path exists as a declaration file, trying common
- * extension variations if the candidate lacks a `.d.ts` extension.
+ * Resolves a candidate path to an existing declaration file within `packagePath`,
+ * mapping `.js`/`.mjs`/`.cjs` targets to sibling `.d.ts`/`.d.mts`/`.d.cts` files.
  */
-function resolveCandidateFile(packagePath: string, targetPath: string): string | null {
+function resolveDeclarationCandidate(packagePath: string, targetPath: string): string | null {
+  const baseDir = safeRealpath(packagePath);
   const resolved = path.isAbsolute(targetPath)
     ? path.resolve(targetPath)
-    : path.resolve(packagePath, targetPath);
+    : path.resolve(baseDir, targetPath);
 
-  // Direct match
-  if (fs.existsSync(resolved)) {
+  const lower = resolved.toLowerCase();
+  const candidatesToTry: string[] = [];
+
+  if (isDeclarationFilePath(resolved)) {
+    candidatesToTry.push(resolved);
+  } else if (lower.endsWith('.cjs')) {
+    const stem = resolved.slice(0, -4);
+    candidatesToTry.push(`${stem}.d.cts`, `${stem}.d.ts`);
+  } else if (lower.endsWith('.mjs')) {
+    const stem = resolved.slice(0, -4);
+    candidatesToTry.push(`${stem}.d.mts`, `${stem}.d.ts`);
+  } else if (lower.endsWith('.js') || lower.endsWith('.jsx')) {
+    const stem = resolved.replace(/\.jsx?$/i, '');
+    candidatesToTry.push(`${stem}.d.ts`, `${stem}.d.mts`, `${stem}.d.cts`);
+  } else {
+    candidatesToTry.push(
+      `${resolved}.d.ts`,
+      `${resolved}.d.mts`,
+      `${resolved}.d.cts`,
+      path.join(resolved, 'index.d.ts'),
+      path.join(resolved, 'index.d.mts'),
+      path.join(resolved, 'index.d.cts')
+    );
+  }
+
+  for (const candidate of candidatesToTry) {
+    if (!isDeclarationFilePath(candidate)) {
+      continue;
+    }
     try {
-      if (fs.statSync(resolved).isFile()) {
-        return resolved;
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile() && isWithinPackage(baseDir, candidate)) {
+        return safeRealpath(candidate);
       }
     } catch {
-      return null;
+      // Continue checking
     }
-  }
-
-  // If missing .d.ts extension
-  const extensionsToTry = ['.d.ts', '.d.mts', '.d.cts'];
-  for (const ext of extensionsToTry) {
-    const withExt = `${resolved}${ext}`;
-    if (fs.existsSync(withExt)) {
-      return withExt;
-    }
-  }
-
-  // Directory target pointing to index.d.ts
-  const asIndex = path.join(resolved, 'index.d.ts');
-  if (fs.existsSync(asIndex)) {
-    return asIndex;
-  }
-
-  // JavaScript entry point mapped to sibling declaration file (.js -> .d.ts)
-  const mappedJs = resolved.replace(/\.(?:m|c)?js$/, '.d.ts');
-  if (mappedJs !== resolved && fs.existsSync(mappedJs)) {
-    return mappedJs;
   }
 
   return null;
 }
 
 /**
- * Extracts candidate declaration paths from the `exports` field of package.json.
- * Prioritizes the main root export ('.') before subpath exports.
+ * Extracts a declaration target string from a conditional exports value.
+ * Prioritizes `types`, then nested `node`/`require`/`import`/`default` conditions,
+ * and finally falls back to runtime targets so sibling `.d.*` files can be resolved.
  */
-function extractExportsDeclarations(packagePath: string, exportsField: unknown): string[] {
-  const rootCandidates: string[] = [];
-  const subpathCandidates: string[] = [];
+function pickDeclarationTarget(value: unknown): string | null {
+  if (typeof value === 'string') {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const picked = pickDeclarationTarget(item);
+      if (picked) return picked;
+    }
+    return null;
+  }
+  if (!value || typeof value !== 'object') {
+    return null;
+  }
 
-  const inspectConditionObject = (obj: Record<string, unknown>, isRoot: boolean) => {
-    // Check direct 'types' condition
-    if (typeof obj.types === 'string') {
-      const resolved = resolveCandidateFile(packagePath, obj.types);
-      if (resolved) {
-        (isRoot ? rootCandidates : subpathCandidates).push(resolved);
+  const obj = value as Record<string, unknown>;
+  if (typeof obj.types === 'string') {
+    return obj.types;
+  }
+
+  const priorityKeys = ['types', 'node', 'require', 'import', 'default'];
+  for (const key of priorityKeys) {
+    if (key in obj) {
+      const picked = pickDeclarationTarget(obj[key]);
+      if (picked) return picked;
+    }
+  }
+
+  return null;
+}
+
+function isEsmRuntimeString(target: string, packageJson?: Record<string, unknown>): boolean {
+  const lower = target.toLowerCase();
+  if (lower.endsWith('.cjs') || lower.endsWith('.d.cts')) {
+    return false;
+  }
+  if (lower.endsWith('.mjs') || lower.endsWith('.mts')) {
+    return true;
+  }
+  return lower.endsWith('.js') && packageJson?.type === 'module';
+}
+
+function pickEsmDeclarationTarget(
+  value: unknown,
+  packageJson?: Record<string, unknown>
+): string | null {
+  if (typeof value === 'string') {
+    return isEsmRuntimeString(value, packageJson) || value.toLowerCase().endsWith('.d.ts') || value.toLowerCase().endsWith('.d.mts')
+      ? value
+      : null;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const picked = pickEsmDeclarationTarget(item, packageJson);
+      if (picked) return picked;
+    }
+    return null;
+  }
+  if (!value || typeof value !== 'object') {
+    return null;
+  }
+
+  const obj = value as Record<string, unknown>;
+
+  // 1. Explicit `types` branch: prefer `types.import`, then `types.default`, then string `types`
+  if ('types' in obj) {
+    const typesVal = obj.types;
+    if (typeof typesVal === 'string') {
+      return typesVal;
+    }
+    if (typesVal && typeof typesVal === 'object' && !Array.isArray(typesVal)) {
+      const tObj = typesVal as Record<string, unknown>;
+      for (const k of ['node', 'import', 'default']) {
+        if (k in tObj) {
+          const picked = pickDeclarationTarget(tObj[k]);
+          if (picked) return picked;
+        }
       }
     }
+  }
 
-    // Check nested condition objects (e.g. import.types, require.types, default.types)
-    for (const [key, val] of Object.entries(obj)) {
-      if (key !== 'types' && val && typeof val === 'object' && !Array.isArray(val)) {
-        inspectConditionObject(val as Record<string, unknown>, isRoot);
-      }
+  // 2. Nested `node` / `import` / `default` branches (never `require`)
+  if ('node' in obj) {
+    const picked = pickEsmDeclarationTarget(obj.node, packageJson);
+    if (picked) return picked;
+  }
+  if ('import' in obj) {
+    const picked = pickDeclarationTarget(obj.import);
+    if (picked) return picked;
+  }
+  if ('default' in obj) {
+    const picked = pickEsmDeclarationTarget(obj.default, packageJson);
+    if (picked) return picked;
+  }
+
+  return null;
+}
+
+function hasEsmRuntimeCandidate(
+  packagePath: string,
+  value: unknown,
+  packageJson?: Record<string, unknown>
+): boolean {
+  const checkPath = (target: string | null): boolean => {
+    if (!target || !isEsmRuntimeString(target, packageJson)) {
+      return false;
+    }
+    const baseDir = safeRealpath(packagePath);
+    const resolved = path.isAbsolute(target) ? path.resolve(target) : path.resolve(baseDir, target);
+    try {
+      return fs.existsSync(resolved) && fs.statSync(resolved).isFile() && isWithinPackage(baseDir, resolved);
+    } catch {
+      return false;
     }
   };
 
-  if (typeof exportsField === 'string') {
-    const resolved = resolveCandidateFile(packagePath, exportsField);
-    if (resolved && (resolved.endsWith('.d.ts') || resolved.endsWith('.d.mts') || resolved.endsWith('.d.cts'))) {
-      rootCandidates.push(resolved);
-    }
-  } else if (exportsField && typeof exportsField === 'object' && !Array.isArray(exportsField)) {
-    const expObj = exportsField as Record<string, unknown>;
-
-    // Handle root '.' entry
-    if (expObj['.']) {
-      if (typeof expObj['.'] === 'string') {
-        const resolved = resolveCandidateFile(packagePath, expObj['.']);
-        if (resolved) rootCandidates.push(resolved);
-      } else if (typeof expObj['.'] === 'object' && expObj['.']) {
-        inspectConditionObject(expObj['.'] as Record<string, unknown>, true);
-      }
-    }
-
-    // Handle direct conditions at root (e.g. { "types": "./index.d.ts" })
-    inspectConditionObject(expObj, true);
-
-    // Handle subpath exports (e.g. "./utils", "./core")
-    for (const [key, value] of Object.entries(expObj)) {
-      if (key === '.' || key === 'types') {
-        continue;
-      }
-      if (typeof value === 'string') {
-        const resolved = resolveCandidateFile(packagePath, value);
-        if (resolved && (resolved.endsWith('.d.ts') || resolved.endsWith('.d.mts') || resolved.endsWith('.d.cts'))) {
-          subpathCandidates.push(resolved);
+  if (typeof value === 'string') {
+    return checkPath(value);
+  }
+  if (Array.isArray(value)) {
+    return value.some((item) => hasEsmRuntimeCandidate(packagePath, item, packageJson));
+  }
+  if (!value || typeof value !== 'object') {
+    return false;
+  }
+  const obj = value as Record<string, unknown>;
+  if ('node' in obj && hasEsmRuntimeCandidate(packagePath, obj.node, packageJson)) {
+    return true;
+  }
+  if ('import' in obj) {
+    const picked = pickDeclarationTarget(obj.import);
+    if (picked) {
+      const baseDir = safeRealpath(packagePath);
+      const resolved = path.isAbsolute(picked) ? path.resolve(picked) : path.resolve(baseDir, picked);
+      try {
+        if (fs.existsSync(resolved) && fs.statSync(resolved).isFile() && isWithinPackage(baseDir, resolved)) {
+          return true;
         }
-      } else if (value && typeof value === 'object' && !Array.isArray(value)) {
-        inspectConditionObject(value as Record<string, unknown>, false);
+      } catch {
+        // continue
       }
     }
   }
-
-  return [...rootCandidates, ...subpathCandidates];
+  if ('default' in obj && hasEsmRuntimeCandidate(packagePath, obj.default, packageJson)) {
+    return true;
+  }
+  return false;
 }
 
-/**
- * Scans metadata fields in package.json to identify declaration candidates in priority order:
- * 1. Explicit `types` or `typings` field.
- * 2. Modern `exports` conditions (root `.` types first, then subpaths).
- * 3. Inferred declaration adjacent to `main` or `module` entry points.
- */
-function extractCandidatesFromPackageJson(
+function expandWildcardDeclarationEntryPoints(
   packagePath: string,
-  packageJson: Record<string, unknown>
-): string[] {
-  const candidates: string[] = [];
-
-  // 1. Explicit types / typings fields
-  const explicitTypes =
-    typeof packageJson.types === 'string'
-      ? packageJson.types
-      : typeof packageJson.typings === 'string'
-      ? packageJson.typings
-      : null;
-
-  if (explicitTypes) {
-    const resolved = resolveCandidateFile(packagePath, explicitTypes);
-    if (resolved) {
-      candidates.push(resolved);
-    }
-  }
-
-  // 2. Modern package.json `exports`
-  if (packageJson.exports) {
-    const fromExports = extractExportsDeclarations(packagePath, packageJson.exports);
-    candidates.push(...fromExports);
-  }
-
-  // 3. Fallback to main or module entry point declarations
-  for (const entryKey of ['main', 'module'] as const) {
-    const entryValue = packageJson[entryKey];
-    if (typeof entryValue === 'string') {
-      const resolved = resolveCandidateFile(packagePath, entryValue);
-      if (resolved && (resolved.endsWith('.d.ts') || resolved.endsWith('.d.mts') || resolved.endsWith('.d.cts'))) {
-        candidates.push(resolved);
-      }
-    }
-  }
-
-  return candidates;
-}
-
-/**
- * Recursively scans directory for declaration files (.d.ts, .d.mts, .d.cts),
- * pruning ignored directories.
- */
-async function scanDirectoryForDeclarations(dir: string, seenDirs: Set<string>): Promise<string[]> {
-  const realDir = path.resolve(dir);
-  if (seenDirs.has(realDir)) {
+  subpathPattern: string,
+  targetPattern: string
+): DeclarationEntryPoint[] {
+  const starIdx = subpathPattern.indexOf('*');
+  const targetStarIdx = targetPattern.indexOf('*');
+  if (starIdx === -1 || targetStarIdx === -1) {
     return [];
   }
-  seenDirs.add(realDir);
 
-  const results: string[] = [];
+  const subPrefix = subpathPattern.slice(0, starIdx);
+  const subSuffix = subpathPattern.slice(starIdx + 1);
+  const targetPrefix = targetPattern.slice(0, targetStarIdx);
+  const targetSuffix = targetPattern.slice(targetStarIdx + 1);
+
+  const dirPath = path.resolve(safeRealpath(packagePath), path.dirname(targetPrefix + 'placeholder'));
+  if (!isWithinPackage(packagePath, dirPath)) {
+    return [];
+  }
 
   let entries: fs.Dirent[];
   try {
-    entries = await fs.promises.readdir(realDir, { withFileTypes: true });
+    entries = fs.readdirSync(dirPath, { withFileTypes: true });
   } catch {
     return [];
   }
 
-  for (const entry of entries) {
-    const fullPath = path.join(realDir, entry.name);
+  const preserveExt = subSuffix === '' && targetSuffix === '';
+  const results: DeclarationEntryPoint[] = [];
+  const seenSubpaths = new Set<string>();
 
-    if (entry.isDirectory()) {
-      if (IGNORED_DIRECTORY_NAMES.has(entry.name.toLowerCase()) || entry.name.startsWith('.')) {
-        continue;
-      }
-      const subResults = await scanDirectoryForDeclarations(fullPath, seenDirs);
-      results.push(...subResults);
-    } else if (entry.isFile()) {
-      const lower = entry.name.toLowerCase();
-      if (
-        (lower.endsWith('.d.ts') || lower.endsWith('.d.mts') || lower.endsWith('.d.cts')) &&
-        !lower.endsWith('.d.ts.map')
-      ) {
-        results.push(fullPath);
-      }
+  for (const entry of entries) {
+    if (results.length >= MAX_WILDCARD_ENTRIES) {
+      break;
+    }
+    if (!entry.isFile()) {
+      continue;
+    }
+    const fileName = entry.name;
+    if (!isDeclarationFilePath(fileName)) {
+      continue;
+    }
+    if (fileName.toLowerCase().startsWith('index.d.')) {
+      continue;
+    }
+    const stem = fileName.replace(/\.d\.(?:m|c)?ts$/i, '');
+    const jsMatchingName = fileName.replace(/\.d\.(m|c)?ts$/i, '.$1js');
+    const wildcardToken = preserveExt ? jsMatchingName : stem;
+    const fullTarget = `${targetPrefix}${preserveExt ? fileName : stem}${targetSuffix}`;
+    const resolved = resolveDeclarationCandidate(packagePath, fullTarget);
+    if (!resolved) {
+      continue;
+    }
+    const subpath = `${subPrefix}${wildcardToken}${subSuffix}`;
+    if (!seenSubpaths.has(subpath)) {
+      seenSubpaths.add(subpath);
+      results.push({ subpath, declarationPath: resolved });
     }
   }
 
@@ -222,72 +299,121 @@ async function scanDirectoryForDeclarations(dir: string, seenDirs: Set<string>):
 }
 
 /**
- * Sorts discovered fallback declaration files by likelihood of being the primary API entry point:
- * - Files named `index.d.*` come first.
- * - Files shallower in directory hierarchy come first.
- * - Alphabetical order as a tiebreaker.
+ * Discovers public TypeScript declaration entry points per package subpath.
+ *
+ * - When `package.json` defines `exports`, resolves only the declared public entry points
+ *   (`.` and named/wildcard subpaths) without scanning internal files.
+ * - When `package.json` has no `exports` field, resolves only the root `.` entry point
+ *   using `types`/`typings`, `main`/`module` sibling `.d.*`, or `index.d.*`.
  */
-function rankDiscoveredDeclarations(files: string[], packagePath: string): string[] {
-  return [...files].sort((a, b) => {
-    const baseA = path.basename(a).toLowerCase();
-    const baseB = path.basename(b).toLowerCase();
-    const isIndexA = baseA.startsWith('index.d.');
-    const isIndexB = baseB.startsWith('index.d.');
+export async function discoverDeclarationEntryPoints(
+  packagePath: string,
+  packageJson?: Record<string, unknown>
+): Promise<DeclarationEntryPoint[]> {
+  const results: DeclarationEntryPoint[] = [];
+  const seenSubpaths = new Set<string>();
 
-    if (isIndexA && !isIndexB) return -1;
-    if (!isIndexA && isIndexB) return 1;
+  const addEntryPoint = (subpath: string, declarationPath: string | null) => {
+    if (!declarationPath || seenSubpaths.has(subpath)) {
+      return;
+    }
+    seenSubpaths.add(subpath);
+    results.push({ subpath, declarationPath });
+  };
 
-    const relA = path.relative(packagePath, a);
-    const relB = path.relative(packagePath, b);
-    const depthA = relA.split(path.sep).length;
-    const depthB = relB.split(path.sep).length;
-
-    if (depthA !== depthB) {
-      return depthA - depthB;
+  const exportsField = packageJson?.exports;
+  if (exportsField !== undefined) {
+    if (typeof exportsField === 'string' || Array.isArray(exportsField)) {
+      const target = pickDeclarationTarget(exportsField);
+      if (target) {
+        addEntryPoint('.', resolveDeclarationCandidate(packagePath, target));
+      }
+      return results;
     }
 
-    return relA.localeCompare(relB);
-  });
+    if (exportsField && typeof exportsField === 'object') {
+      const expObj = exportsField as Record<string, unknown>;
+      const keys = Object.keys(expObj);
+      const hasSubpathKeys = keys.some((k) => k === '.' || k.startsWith('./'));
+
+      if (!hasSubpathKeys) {
+        const target = pickDeclarationTarget(expObj);
+        if (target) {
+          addEntryPoint('.', resolveDeclarationCandidate(packagePath, target));
+        }
+        return results;
+      }
+
+      const orderedKeys = [
+        ...(keys.includes('.') ? ['.'] : []),
+        ...keys.filter((k) => k !== '.' && k.startsWith('./')),
+      ];
+
+      for (const subpath of orderedKeys) {
+        if (subpath === './package.json' || subpath.endsWith('.json')) {
+          continue;
+        }
+        const condVal = expObj[subpath];
+        if (subpath.includes('*')) {
+          const target = pickDeclarationTarget(condVal);
+          if (!target) continue;
+          for (const expanded of expandWildcardDeclarationEntryPoints(packagePath, subpath, target)) {
+            addEntryPoint(expanded.subpath, expanded.declarationPath);
+          }
+        } else {
+          // Prefer the ESM declaration when a valid ESM runtime target also exists;
+          // otherwise fall back to the default/CJS declaration target.
+          const esmTarget = hasEsmRuntimeCandidate(packagePath, condVal, packageJson)
+            ? pickEsmDeclarationTarget(condVal, packageJson)
+            : null;
+          const esmResolved = esmTarget ? resolveDeclarationCandidate(packagePath, esmTarget) : null;
+          if (esmResolved) {
+            addEntryPoint(subpath, esmResolved);
+          } else {
+            const fallbackTarget = pickDeclarationTarget(condVal);
+            if (fallbackTarget) {
+              addEntryPoint(subpath, resolveDeclarationCandidate(packagePath, fallbackTarget));
+            }
+          }
+        }
+      }
+
+      return results;
+    }
+  }
+
+  // Fallback for packages without `exports`: resolve root '.' only
+  if (packageJson) {
+    for (const field of ['types', 'typings', 'main', 'module']) {
+      const val = packageJson[field];
+      if (typeof val === 'string' && val.trim()) {
+        const resolved = resolveDeclarationCandidate(packagePath, val.trim());
+        if (resolved) {
+          addEntryPoint('.', resolved);
+          return results;
+        }
+      }
+    }
+  }
+
+  for (const indexName of ['index.d.ts', 'index.d.mts', 'index.d.cts']) {
+    const resolved = resolveDeclarationCandidate(packagePath, indexName);
+    if (resolved) {
+      addEntryPoint('.', resolved);
+      return results;
+    }
+  }
+
+  return results;
 }
 
 /**
- * Identifies candidate TypeScript declaration files (.d.ts) within an extracted package
- * in priority order.
- *
- * @param packagePath The root path of the extracted package files.
- * @param packageJson Parsed package.json metadata object (if available).
- * @returns Array of absolute paths to candidate declaration files in priority order.
+ * Legacy helper returning prioritized declaration entry-point paths.
  */
 export async function findDeclarationFiles(
   packagePath: string,
   packageJson?: Record<string, unknown>
 ): Promise<string[]> {
-  const candidates: string[] = [];
-  const seenPaths = new Set<string>();
-
-  const addCandidate = (filePath: string) => {
-    const canonical = path.resolve(filePath);
-    if (!seenPaths.has(canonical)) {
-      seenPaths.add(canonical);
-      candidates.push(canonical);
-    }
-  };
-
-  // 1. Gather candidates from package.json metadata (types, exports, main)
-  if (packageJson) {
-    const metadataCandidates = extractCandidatesFromPackageJson(packagePath, packageJson);
-    for (const cand of metadataCandidates) {
-      addCandidate(cand);
-    }
-  }
-
-  // 2. Discover declaration files from filesystem scan
-  const scanned = await scanDirectoryForDeclarations(packagePath, new Set<string>());
-  const ranked = rankDiscoveredDeclarations(scanned, packagePath);
-
-  for (const cand of ranked) {
-    addCandidate(cand);
-  }
-
-  return candidates;
+  const entryPoints = await discoverDeclarationEntryPoints(packagePath, packageJson);
+  return entryPoints.map((ep) => ep.declarationPath);
 }

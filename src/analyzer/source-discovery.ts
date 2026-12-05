@@ -1,39 +1,33 @@
 import * as fs from 'fs';
 import * as path from 'path';
+import { ModuleFormat } from './types';
 
-/** Directories to exclude when discovering JavaScript/TypeScript source files. */
-const IGNORED_DIRECTORY_NAMES = new Set([
-  'node_modules',
-  '.git',
-  'test',
-  'tests',
-  '__tests__',
-  'example',
-  'examples',
-  'coverage',
-  '.nyc_output',
-  'fixtures',
-  'fixture',
-  'spec',
-  'specs',
-  'docs',
-  'documentation',
-  'benchmarks',
-  'benchmark',
-  'samples',
-]);
-
-/** Allowed source file extensions (in precedence order). */
+const MAX_WILDCARD_ENTRIES = 50;
 const SOURCE_EXTENSIONS = ['.ts', '.tsx', '.mjs', '.js', '.cjs', '.jsx'] as const;
 
-/**
- * Checks whether a filename represents an eligible JS/TS source file
- * and explicitly excludes declaration files and sourcemaps.
- */
+export interface SourceEntryPoint {
+  subpath: string;
+  runtimePath: string;
+  moduleFormat: ModuleFormat;
+}
+
+function safeRealpath(targetPath: string): string {
+  try {
+    return fs.realpathSync(targetPath);
+  } catch {
+    return path.resolve(targetPath);
+  }
+}
+
+function isWithinPackage(packagePath: string, candidatePath: string): boolean {
+  const canonicalPkg = safeRealpath(packagePath);
+  const canonicalCandidate = safeRealpath(candidatePath);
+  const rel = path.relative(canonicalPkg, canonicalCandidate);
+  return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
 function isSourceFile(fileName: string): boolean {
   const lower = fileName.toLowerCase();
-
-  // Exclude declaration files and sourcemaps
   if (
     lower.endsWith('.d.ts') ||
     lower.endsWith('.d.mts') ||
@@ -42,260 +36,305 @@ function isSourceFile(fileName: string): boolean {
   ) {
     return false;
   }
-
   return SOURCE_EXTENSIONS.some((ext) => lower.endsWith(ext));
 }
 
-/**
- * Checks if a candidate path exists as an eligible source file,
- * resolving extension omissions or directory index references.
- */
-function resolveCandidateSourceFile(packagePath: string, targetPath: string): string | null {
+function resolveSourceCandidate(packagePath: string, targetPath: string): string | null {
+  const baseDir = safeRealpath(packagePath);
   const resolved = path.isAbsolute(targetPath)
     ? path.resolve(targetPath)
-    : path.resolve(packagePath, targetPath);
+    : path.resolve(baseDir, targetPath);
 
-  // 1. Direct match
-  if (fs.existsSync(resolved)) {
+  const candidatesToTry: string[] = [resolved];
+  for (const ext of SOURCE_EXTENSIONS) {
+    candidatesToTry.push(`${resolved}${ext}`);
+    candidatesToTry.push(path.join(resolved, `index${ext}`));
+  }
+
+  for (const candidate of candidatesToTry) {
+    if (!isSourceFile(candidate)) {
+      continue;
+    }
     try {
-      if (fs.statSync(resolved).isFile() && isSourceFile(resolved)) {
-        return resolved;
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile() && isWithinPackage(baseDir, candidate)) {
+        return safeRealpath(candidate);
       }
     } catch {
-      return null;
-    }
-  }
-
-  // 2. Try candidate with source extensions (.ts, .tsx, .mjs, .js, .cjs, .jsx)
-  for (const ext of SOURCE_EXTENSIONS) {
-    const withExt = `${resolved}${ext}`;
-    if (fs.existsSync(withExt)) {
-      try {
-        if (fs.statSync(withExt).isFile()) {
-          return withExt;
-        }
-      } catch {
-        // Continue
-      }
-    }
-  }
-
-  // 3. Try directory target pointing to index.<ext>
-  for (const ext of SOURCE_EXTENSIONS) {
-    const asIndex = path.join(resolved, `index${ext}`);
-    if (fs.existsSync(asIndex)) {
-      try {
-        if (fs.statSync(asIndex).isFile()) {
-          return asIndex;
-        }
-      } catch {
-        // Continue
-      }
+      // Continue checking
     }
   }
 
   return null;
 }
 
-/**
- * Traverses an exports condition object and collects referenced source paths.
- */
-function inspectConditionObject(
-  packagePath: string,
-  conditionObj: Record<string, unknown>,
-  isRoot: boolean,
-  rootCandidates: string[],
-  subpathCandidates: string[]
-): void {
-  // Condition precedence: import -> require -> default -> other string values
-  const priorityKeys = ['import', 'require', 'default'];
+function collectConditionFlags(
+  value: unknown,
+  visited: Set<unknown> = new Set()
+): { hasImport: boolean; hasRequire: boolean } {
+  if (!value || typeof value !== 'object' || visited.has(value)) {
+    return { hasImport: false, hasRequire: false };
+  }
+  visited.add(value);
 
-  for (const key of priorityKeys) {
-    const val = conditionObj[key];
-    if (typeof val === 'string') {
-      const resolved = resolveCandidateSourceFile(packagePath, val);
-      if (resolved) {
-        (isRoot ? rootCandidates : subpathCandidates).push(resolved);
-      }
-    } else if (val && typeof val === 'object' && !Array.isArray(val)) {
-      inspectConditionObject(
-        packagePath,
-        val as Record<string, unknown>,
-        isRoot,
-        rootCandidates,
-        subpathCandidates
-      );
+  if (Array.isArray(value)) {
+    let hasImport = false;
+    let hasRequire = false;
+    for (const item of value) {
+      const sub = collectConditionFlags(item, visited);
+      hasImport = hasImport || sub.hasImport;
+      hasRequire = hasRequire || sub.hasRequire;
+    }
+    return { hasImport, hasRequire };
+  }
+
+  const obj = value as Record<string, unknown>;
+  let hasImport = 'import' in obj;
+  let hasRequire = 'require' in obj;
+
+  for (const key of ['node', 'default', 'browser']) {
+    if (key in obj) {
+      const sub = collectConditionFlags(obj[key], visited);
+      hasImport = hasImport || sub.hasImport;
+      hasRequire = hasRequire || sub.hasRequire;
     }
   }
 
-  // Check any remaining condition branches (excluding 'types')
-  for (const [key, val] of Object.entries(conditionObj)) {
-    if (priorityKeys.includes(key) || key === 'types') {
-      continue;
-    }
-    if (typeof val === 'string') {
-      const resolved = resolveCandidateSourceFile(packagePath, val);
-      if (resolved) {
-        (isRoot ? rootCandidates : subpathCandidates).push(resolved);
-      }
-    } else if (val && typeof val === 'object' && !Array.isArray(val)) {
-      inspectConditionObject(
-        packagePath,
-        val as Record<string, unknown>,
-        isRoot,
-        rootCandidates,
-        subpathCandidates
-      );
-    }
+  return { hasImport, hasRequire };
+}
+
+export function inferFormatFromCondition(
+  conditionValue: unknown,
+  packageJson?: Record<string, unknown>,
+  resolvedPath?: string
+): ModuleFormat {
+  const { hasImport, hasRequire } = collectConditionFlags(conditionValue);
+  if (hasImport && hasRequire) {
+    return 'dual';
   }
+
+  const lowerPath = resolvedPath?.toLowerCase();
+  if (lowerPath?.endsWith('.cjs')) {
+    return 'cjs';
+  }
+  if (lowerPath?.endsWith('.mjs')) {
+    return 'esm';
+  }
+
+  const pkgType = typeof packageJson?.type === 'string' ? packageJson.type : undefined;
+  if (pkgType === 'module') {
+    return 'esm';
+  }
+  if (pkgType === 'commonjs') {
+    return 'cjs';
+  }
+
+  if (hasImport) {
+    return 'esm';
+  }
+  if (hasRequire || lowerPath?.endsWith('.js')) {
+    return 'cjs';
+  }
+  return 'unknown';
+}
+
+function isEsmRuntimeTarget(target: string, packageJson?: Record<string, unknown>): boolean {
+  const lower = target.toLowerCase();
+  if (lower.endsWith('.cjs')) {
+    return false;
+  }
+  if (lower.endsWith('.mjs')) {
+    return true;
+  }
+  return lower.endsWith('.js') && packageJson?.type === 'module';
 }
 
 /**
- * Extracts candidate source paths from the `exports` field of package.json.
- * Prioritizes the main root export ('.') before subpath exports.
+ * Extracts an ESM runtime target (`import`, or `default` when `.mjs`/ESM `.js`),
+ * never descending into `require`, `types`, or `browser`.
  */
-function extractExportsSources(packagePath: string, exportsField: unknown): string[] {
-  const rootCandidates: string[] = [];
-  const subpathCandidates: string[] = [];
-
-  if (typeof exportsField === 'string') {
-    const resolved = resolveCandidateSourceFile(packagePath, exportsField);
-    if (resolved) {
-      rootCandidates.push(resolved);
+function pickEsmRuntimeTarget(
+  value: unknown,
+  packageJson?: Record<string, unknown>
+): string | null {
+  if (typeof value === 'string') {
+    return isEsmRuntimeTarget(value, packageJson) ? value : null;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const picked = pickEsmRuntimeTarget(item, packageJson);
+      if (picked) return picked;
     }
-  } else if (exportsField && typeof exportsField === 'object' && !Array.isArray(exportsField)) {
-    const expObj = exportsField as Record<string, unknown>;
+    return null;
+  }
+  if (!value || typeof value !== 'object') {
+    return null;
+  }
 
-    // Handle root '.' entry
-    if (expObj['.']) {
-      if (typeof expObj['.'] === 'string') {
-        const resolved = resolveCandidateSourceFile(packagePath, expObj['.']);
-        if (resolved) rootCandidates.push(resolved);
-      } else if (typeof expObj['.'] === 'object' && expObj['.']) {
-        inspectConditionObject(
-          packagePath,
-          expObj['.'] as Record<string, unknown>,
-          true,
-          rootCandidates,
-          subpathCandidates
-        );
+  const obj = value as Record<string, unknown>;
+  if ('node' in obj) {
+    const picked = pickEsmRuntimeTarget(obj.node, packageJson);
+    if (picked) return picked;
+  }
+  if ('import' in obj) {
+    const picked = pickRuntimeTarget(obj.import);
+    if (picked && !picked.toLowerCase().endsWith('.cjs')) return picked;
+  }
+  if ('default' in obj) {
+    const picked = pickEsmRuntimeTarget(obj.default, packageJson);
+    if (picked) return picked;
+  }
+
+  return null;
+}
+
+function hasPairedEsmDeclaration(
+  packagePath: string,
+  value: unknown,
+  esmRuntimePath: string,
+  packageJson?: Record<string, unknown>
+): boolean {
+  const baseDir = safeRealpath(packagePath);
+  const checkDecl = (target: string | null): boolean => {
+    if (!target) return false;
+    const resolved = path.isAbsolute(target) ? path.resolve(target) : path.resolve(baseDir, target);
+    const lower = resolved.toLowerCase();
+    const candidates =
+      lower.endsWith('.d.ts') || lower.endsWith('.d.mts') || lower.endsWith('.d.cts')
+        ? [resolved]
+        : [
+            resolved.replace(/\.(?:m|c)?js$/i, '.d.ts'),
+            resolved.replace(/\.(?:m|c)?js$/i, '.d.mts'),
+          ];
+    return candidates.some((c) => {
+      try {
+        return fs.existsSync(c) && fs.statSync(c).isFile() && isWithinPackage(baseDir, c);
+      } catch {
+        return false;
       }
-    }
+    });
+  };
 
-    // Direct conditions at root level (e.g. { "import": "./index.mjs" })
-    inspectConditionObject(packagePath, expObj, true, rootCandidates, subpathCandidates);
-
-    // Subpath exports (e.g. "./utils", "./core")
-    for (const [key, value] of Object.entries(expObj)) {
-      if (key === '.' || key === 'types') {
-        continue;
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    const obj = value as Record<string, unknown>;
+    if ('types' in obj) {
+      const typesVal = obj.types;
+      if (typeof typesVal === 'string') {
+        return checkDecl(typesVal);
       }
-      if (typeof value === 'string') {
-        const resolved = resolveCandidateSourceFile(packagePath, value);
-        if (resolved) {
-          subpathCandidates.push(resolved);
+      if (typesVal && typeof typesVal === 'object' && !Array.isArray(typesVal)) {
+        const tObj = typesVal as Record<string, unknown>;
+        for (const k of ['node', 'import', 'default']) {
+          if (k in tObj && checkDecl(pickRuntimeTarget(tObj[k]))) {
+            return true;
+          }
         }
-      } else if (value && typeof value === 'object' && !Array.isArray(value)) {
-        inspectConditionObject(
-          packagePath,
-          value as Record<string, unknown>,
-          false,
-          rootCandidates,
-          subpathCandidates
-        );
+      }
+    }
+    if ('import' in obj && obj.import && typeof obj.import === 'object' && !Array.isArray(obj.import)) {
+      const impObj = obj.import as Record<string, unknown>;
+      if (typeof impObj.types === 'string' && checkDecl(impObj.types)) {
+        return true;
       }
     }
   }
 
-  return [...rootCandidates, ...subpathCandidates];
+  return checkDecl(esmRuntimePath);
 }
 
 /**
- * Scans metadata fields in package.json to identify source file entry points in priority order:
- * 1. Root and subpath `exports` conditions (import, require, default).
- * 2. `module` entry point (ESM).
- * 3. `main` entry point (CJS/standard).
- * 4. `browser` entry point (if string).
+ * Picks a runtime target from an exports condition value.
+ * Prefers `node`, `require`, `import`, `default` (explicitly skipping `types` and custom source keys).
  */
-function extractCandidatesFromPackageJson(
+function pickRuntimeTarget(value: unknown): string | null {
+  if (typeof value === 'string') {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const picked = pickRuntimeTarget(item);
+      if (picked) return picked;
+    }
+    return null;
+  }
+  if (!value || typeof value !== 'object') {
+    return null;
+  }
+
+  const obj = value as Record<string, unknown>;
+  const priorityKeys = ['node', 'require', 'import', 'default'];
+  for (const key of priorityKeys) {
+    if (key in obj) {
+      const picked = pickRuntimeTarget(obj[key]);
+      if (picked) return picked;
+    }
+  }
+
+  return null;
+}
+
+function expandWildcardSourceEntryPoints(
   packagePath: string,
-  packageJson: Record<string, unknown>
-): string[] {
-  const candidates: string[] = [];
-
-  // 1. Modern package.json `exports`
-  if (packageJson.exports) {
-    const fromExports = extractExportsSources(packagePath, packageJson.exports);
-    candidates.push(...fromExports);
-  }
-
-  // 2. ESM module entry point
-  if (typeof packageJson.module === 'string') {
-    const resolved = resolveCandidateSourceFile(packagePath, packageJson.module);
-    if (resolved) {
-      candidates.push(resolved);
-    }
-  }
-
-  // 3. Source field (used by bundlers like microbundle/parcel)
-  if (typeof packageJson.source === 'string') {
-    const resolved = resolveCandidateSourceFile(packagePath, packageJson.source);
-    if (resolved) {
-      candidates.push(resolved);
-    }
-  }
-
-  // 4. Standard main entry point
-  if (typeof packageJson.main === 'string') {
-    const resolved = resolveCandidateSourceFile(packagePath, packageJson.main);
-    if (resolved) {
-      candidates.push(resolved);
-    }
-  }
-
-  // 5. Browser entry point (when pointing to a specific file)
-  if (typeof packageJson.browser === 'string') {
-    const resolved = resolveCandidateSourceFile(packagePath, packageJson.browser);
-    if (resolved) {
-      candidates.push(resolved);
-    }
-  }
-
-  return candidates;
-}
-
-/**
- * Recursively scans directory for eligible source files, pruning ignored directories.
- */
-async function scanDirectoryForSources(dir: string, seenDirs: Set<string>): Promise<string[]> {
-  const realDir = path.resolve(dir);
-  if (seenDirs.has(realDir)) {
+  subpathPattern: string,
+  targetPattern: string,
+  conditionValue: unknown,
+  packageJson?: Record<string, unknown>
+): SourceEntryPoint[] {
+  const starIdx = subpathPattern.indexOf('*');
+  const targetStarIdx = targetPattern.indexOf('*');
+  if (starIdx === -1 || targetStarIdx === -1) {
     return [];
   }
-  seenDirs.add(realDir);
 
-  const results: string[] = [];
+  const subPrefix = subpathPattern.slice(0, starIdx);
+  const subSuffix = subpathPattern.slice(starIdx + 1);
+  const targetPrefix = targetPattern.slice(0, targetStarIdx);
+  const targetSuffix = targetPattern.slice(targetStarIdx + 1);
+
+  const dirPath = path.resolve(safeRealpath(packagePath), path.dirname(targetPrefix + 'placeholder'));
+  if (!isWithinPackage(packagePath, dirPath)) {
+    return [];
+  }
 
   let entries: fs.Dirent[];
   try {
-    entries = await fs.promises.readdir(realDir, { withFileTypes: true });
+    entries = fs.readdirSync(dirPath, { withFileTypes: true });
   } catch {
     return [];
   }
 
-  for (const entry of entries) {
-    const fullPath = path.join(realDir, entry.name);
+  const preserveExt = subSuffix === '' && targetSuffix === '';
+  const results: SourceEntryPoint[] = [];
+  const seenSubpaths = new Set<string>();
 
-    if (entry.isDirectory()) {
-      if (IGNORED_DIRECTORY_NAMES.has(entry.name.toLowerCase()) || entry.name.startsWith('.')) {
-        continue;
-      }
-      const subResults = await scanDirectoryForSources(fullPath, seenDirs);
-      results.push(...subResults);
-    } else if (entry.isFile()) {
-      if (isSourceFile(entry.name)) {
-        results.push(fullPath);
-      }
+  for (const entry of entries) {
+    if (results.length >= MAX_WILDCARD_ENTRIES) {
+      break;
+    }
+    if (!entry.isFile()) {
+      continue;
+    }
+    const fileName = entry.name;
+    if (!isSourceFile(fileName)) {
+      continue;
+    }
+    const stem = fileName.replace(/\.(?:ts|tsx|mjs|js|cjs|jsx)$/i, '');
+    if (stem === 'index') {
+      continue;
+    }
+    const wildcardToken = preserveExt ? fileName : stem;
+    const fullTarget = `${targetPrefix}${wildcardToken}${targetSuffix}`;
+    const resolved = resolveSourceCandidate(packagePath, fullTarget);
+    if (!resolved) {
+      continue;
+    }
+    const subpath = `${subPrefix}${wildcardToken}${subSuffix}`;
+    if (!seenSubpaths.has(subpath)) {
+      seenSubpaths.add(subpath);
+      results.push({
+        subpath,
+        runtimePath: resolved,
+        moduleFormat: inferFormatFromCondition(conditionValue, packageJson, resolved),
+      });
     }
   }
 
@@ -303,81 +342,146 @@ async function scanDirectoryForSources(dir: string, seenDirs: Set<string>): Prom
 }
 
 /**
- * Sorts discovered fallback source files by likelihood of being the primary API entry point:
- * - Files named `index.*` come first.
- * - Files shallower in directory hierarchy come first.
- * - TypeScript source files (.ts, .tsx) rank ahead of compiled JavaScript (.js, .cjs).
- * - Alphabetical order as a tiebreaker.
+ * Discovers public runtime source entry points per package subpath.
+ *
+ * - When `package.json` defines `exports`, resolves only the declared public entry points
+ *   (`.` and named/wildcard subpaths) without scanning internal files.
+ * - When `package.json` has no `exports` field, resolves only the root `.` entry point
+ *   using `main`, `module`, or `index.{js,mjs,cjs,ts,tsx,jsx}`.
  */
-function rankDiscoveredSources(files: string[], packagePath: string): string[] {
-  return [...files].sort((a, b) => {
-    const baseA = path.basename(a).toLowerCase();
-    const baseB = path.basename(b).toLowerCase();
-    const isIndexA = baseA.startsWith('index.');
-    const isIndexB = baseB.startsWith('index.');
+export async function discoverSourceEntryPoints(
+  packagePath: string,
+  packageJson?: Record<string, unknown>
+): Promise<SourceEntryPoint[]> {
+  const results: SourceEntryPoint[] = [];
+  const seenSubpaths = new Set<string>();
 
-    if (isIndexA && !isIndexB) return -1;
-    if (!isIndexA && isIndexB) return 1;
+  const addEntryPoint = (
+    subpath: string,
+    runtimePath: string | null,
+    moduleFormat: ModuleFormat
+  ) => {
+    if (!runtimePath || seenSubpaths.has(subpath)) {
+      return;
+    }
+    seenSubpaths.add(subpath);
+    results.push({ subpath, runtimePath, moduleFormat });
+  };
 
-    const relA = path.relative(packagePath, a);
-    const relB = path.relative(packagePath, b);
-    const depthA = relA.split(path.sep).length;
-    const depthB = relB.split(path.sep).length;
-
-    if (depthA !== depthB) {
-      return depthA - depthB;
+  const exportsField = packageJson?.exports;
+  if (exportsField !== undefined) {
+    if (typeof exportsField === 'string' || Array.isArray(exportsField)) {
+      const target = pickRuntimeTarget(exportsField);
+      if (target) {
+        const resolved = resolveSourceCandidate(packagePath, target);
+        addEntryPoint('.', resolved, inferFormatFromCondition(exportsField, packageJson, resolved ?? undefined));
+      }
+      return results;
     }
 
-    // Prefer TypeScript sources over JS if depth is identical
-    const isTsA = baseA.endsWith('.ts') || baseA.endsWith('.tsx');
-    const isTsB = baseB.endsWith('.ts') || baseB.endsWith('.tsx');
-    if (isTsA && !isTsB) return -1;
-    if (!isTsA && isTsB) return 1;
+    if (exportsField && typeof exportsField === 'object') {
+      const expObj = exportsField as Record<string, unknown>;
+      const keys = Object.keys(expObj);
+      const hasSubpathKeys = keys.some((k) => k === '.' || k.startsWith('./'));
 
-    return relA.localeCompare(relB);
-  });
+      if (!hasSubpathKeys) {
+        const target = pickRuntimeTarget(expObj);
+        if (target) {
+          const resolved = resolveSourceCandidate(packagePath, target);
+          addEntryPoint('.', resolved, inferFormatFromCondition(expObj, packageJson, resolved ?? undefined));
+        }
+        return results;
+      }
+
+      const orderedKeys = [
+        ...(keys.includes('.') ? ['.'] : []),
+        ...keys.filter((k) => k !== '.' && k.startsWith('./')),
+      ];
+
+      for (const subpath of orderedKeys) {
+        if (subpath === './package.json' || subpath.endsWith('.json')) {
+          continue;
+        }
+        const condVal = expObj[subpath];
+        if (subpath.includes('*')) {
+          const target = pickRuntimeTarget(condVal);
+          if (!target) continue;
+          for (const expanded of expandWildcardSourceEntryPoints(
+            packagePath,
+            subpath,
+            target,
+            condVal,
+            packageJson
+          )) {
+            addEntryPoint(expanded.subpath, expanded.runtimePath, expanded.moduleFormat);
+          }
+        } else {
+          // Prefer the ESM runtime when it resolves to a valid file and has a paired declaration
+          // (or when no CJS fallback exists); otherwise fall back to CJS/default.
+          const esmTarget = pickEsmRuntimeTarget(condVal, packageJson);
+          const esmResolved = esmTarget ? resolveSourceCandidate(packagePath, esmTarget) : null;
+          const fallbackTarget = pickRuntimeTarget(condVal);
+          const fallbackResolved = fallbackTarget ? resolveSourceCandidate(packagePath, fallbackTarget) : null;
+
+          const chosenResolved =
+            esmResolved &&
+            (!fallbackResolved || hasPairedEsmDeclaration(packagePath, condVal, esmResolved, packageJson))
+              ? esmResolved
+              : fallbackResolved;
+
+          if (chosenResolved) {
+            addEntryPoint(
+              subpath,
+              chosenResolved,
+              inferFormatFromCondition(condVal, packageJson, chosenResolved)
+            );
+          }
+        }
+      }
+
+      return results;
+    }
+  }
+
+  // Fallback for packages without `exports`: resolve root '.' only
+  if (packageJson) {
+    const hasMain = typeof packageJson.main === 'string' && packageJson.main.trim().length > 0;
+    const hasModule = typeof packageJson.module === 'string' && packageJson.module.trim().length > 0;
+
+    for (const field of ['main', 'module']) {
+      const val = packageJson[field];
+      if (typeof val === 'string' && val.trim()) {
+        const resolved = resolveSourceCandidate(packagePath, val.trim());
+        if (resolved) {
+          const format: ModuleFormat =
+            hasMain && hasModule
+              ? 'dual'
+              : inferFormatFromCondition(undefined, packageJson, resolved);
+          addEntryPoint('.', resolved, format);
+          return results;
+        }
+      }
+    }
+  }
+
+  for (const ext of ['.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx']) {
+    const resolved = resolveSourceCandidate(packagePath, `index${ext}`);
+    if (resolved) {
+      addEntryPoint('.', resolved, inferFormatFromCondition(undefined, packageJson, resolved));
+      return results;
+    }
+  }
+
+  return results;
 }
 
 /**
- * Identifies candidate JavaScript/TypeScript source files (.js, .jsx, .mjs, .cjs, .ts, .tsx)
- * within an extracted package in priority order.
- *
- * Explicitly excludes declaration files (.d.ts, .d.mts, .d.cts) and sourcemaps.
- *
- * @param packagePath The root path of the extracted package files.
- * @param packageJson Parsed package.json metadata object (if available).
- * @returns Array of absolute paths to candidate source files in priority order.
+ * Legacy helper returning prioritized source entry-point paths.
  */
 export async function findSourceFiles(
   packagePath: string,
   packageJson?: Record<string, unknown>
 ): Promise<string[]> {
-  const candidates: string[] = [];
-  const seenPaths = new Set<string>();
-
-  const addCandidate = (filePath: string) => {
-    const canonical = path.resolve(filePath);
-    if (!seenPaths.has(canonical)) {
-      seenPaths.add(canonical);
-      candidates.push(canonical);
-    }
-  };
-
-  // 1. Gather candidates from package.json metadata (exports, module, source, main, browser)
-  if (packageJson) {
-    const metadataCandidates = extractCandidatesFromPackageJson(packagePath, packageJson);
-    for (const cand of metadataCandidates) {
-      addCandidate(cand);
-    }
-  }
-
-  // 2. Discover source files from filesystem scan fallback
-  const scanned = await scanDirectoryForSources(packagePath, new Set<string>());
-  const ranked = rankDiscoveredSources(scanned, packagePath);
-
-  for (const cand of ranked) {
-    addCandidate(cand);
-  }
-
-  return candidates;
+  const entryPoints = await discoverSourceEntryPoints(packagePath, packageJson);
+  return entryPoints.map((ep) => ep.runtimePath);
 }
