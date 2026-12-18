@@ -90,6 +90,11 @@ Toolloom runs a deterministic local pipeline:
 ## Security Model
 
 Toolloom reports its execution mode as `permission-restricted`, which **is not an OS-level sandbox**. Invoked package functions execute in a Node.js worker process (`out/mcp/worker.js`) with timeout and lifecycle management, not hardware/OS containerization. Only convert and run npm packages you trust.
+Toolloom executes package tools in an isolated Node.js worker process (`out/mcp/worker.js`) using `permission-restricted` mode (Node.js Permission Model), which **is not an OS-level sandbox**. By default, Toolloom requires Permission Model support and will fail with an error rather than silently downgrading to unrestricted `fault-isolated` execution.
+
+- **What is restricted:** Filesystem reads are limited to the worker script and extracted package directory; filesystem writes, `child_process` spawning, `worker_threads`, FFI, and WASI are denied; `process.env` is stripped to `NODE_ENV=production`; V8 heap (`128 MB`) and execution timeouts (`10s`) are enforced.
+- **What is NOT restricted:** **Network access is NOT blocked** (`fetch`, `http`, `net`, and `dns` remain available to executed package code). Native addons and OS-level `npm install` disk quotas are not enforced by Node's Permission Model.
+- **Untrusted packages:** Because executed package code can still make outbound or local network requests, **only convert and run npm packages you trust**. OS-level network/container isolation is outside v0.0.1 scope.
 
 ## Troubleshooting
 
@@ -111,5 +116,13 @@ Toolloom reports its execution mode as `permission-restricted`, which **is not a
 3. Press `F5` in VS Code to launch the Extension Development Host.
 4. Run tests:
    ```bash
-   node --test test/*.test.js
+   npm test
+   ```
+5. Run the real-world compatibility matrix (requires npm registry access):
+   ```bash
+   npm run test:compat
+   ```
+6. Package the extension:
+   ```bash
+   npx vsce package
    ```

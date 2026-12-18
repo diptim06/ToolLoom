@@ -121,6 +121,22 @@ async function runTests() {
       'Expected Unknown tool error message'
     );
     console.log('PASS: tools/call with unknown tool returned MCP error result');
+
+    // 9. Reject non-object params.arguments with JSON-RPC -32602 Invalid params
+    for (const [idx, badArgs] of ['not-an-object', [1, 2], 42, null].entries()) {
+      const badResp = await transport.clientRequest(
+        'tools/call',
+        {
+          name: 'mcp-fixture-pkg_greet',
+          arguments: badArgs,
+        },
+        10 + idx
+      );
+      assert.strictEqual(badResp.result, undefined);
+      assert.ok(badResp.error, `Expected JSON-RPC error for arguments=${JSON.stringify(badArgs)}`);
+      assert.strictEqual(badResp.error.code, -32602);
+    }
+    console.log('PASS: tools/call rejects non-object arguments with -32602 Invalid params');
   } finally {
     await server.stop();
     registry.clear();

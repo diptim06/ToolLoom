@@ -347,12 +347,48 @@ export class McpServer {
 
         // Execute a tool call
         case 'tools/call': {
-          const params = request.params || {};
+          if (
+            request.params !== undefined &&
+            (typeof request.params !== 'object' ||
+              Array.isArray(request.params) ||
+              request.params === null)
+          ) {
+            if (!isNotification) {
+              await this.sendResponse({
+                jsonrpc: '2.0',
+                id: request.id!,
+                error: {
+                  code: -32602,
+                  message: 'Invalid params: "params" must be a JSON object.',
+                },
+              });
+            }
+            break;
+          }
+
+          const params = (request.params ?? {}) as Record<string, unknown>;
           const toolName = typeof params.name === 'string' ? params.name : '';
-          const args =
-            params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments)
-              ? (params.arguments as Record<string, unknown>)
-              : {};
+
+          if (
+            params.arguments !== undefined &&
+            (typeof params.arguments !== 'object' ||
+              Array.isArray(params.arguments) ||
+              params.arguments === null)
+          ) {
+            if (!isNotification) {
+              await this.sendResponse({
+                jsonrpc: '2.0',
+                id: request.id!,
+                error: {
+                  code: -32602,
+                  message: 'Invalid params: "arguments" must be a JSON object.',
+                },
+              });
+            }
+            break;
+          }
+
+          const args = (params.arguments ?? {}) as Record<string, unknown>;
 
           const toolResult: McpToolCallResult = await executeToolCall(
             { name: toolName, arguments: args },

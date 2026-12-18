@@ -310,14 +310,14 @@ function resolveRelativeDeclarationPath(
 
   if (isDeclarationFile(directPath)) {
     candidatesToTry.push(directPath);
-  } else if (lower.endsWith('.cjs')) {
+  } else if (lower.endsWith('.cjs') || lower.endsWith('.cts')) {
     const stem = directPath.slice(0, -4);
     candidatesToTry.push(`${stem}.d.cts`, `${stem}.d.ts`);
-  } else if (lower.endsWith('.mjs')) {
+  } else if (lower.endsWith('.mjs') || lower.endsWith('.mts')) {
     const stem = directPath.slice(0, -4);
     candidatesToTry.push(`${stem}.d.mts`, `${stem}.d.ts`);
-  } else if (lower.endsWith('.js') || lower.endsWith('.jsx')) {
-    const stem = directPath.replace(/\.jsx?$/i, '');
+  } else if (lower.endsWith('.js') || lower.endsWith('.jsx') || lower.endsWith('.ts') || lower.endsWith('.tsx')) {
+    const stem = directPath.replace(/\.(?:jsx?|tsx?)$/i, '');
     candidatesToTry.push(`${stem}.d.ts`, `${stem}.d.mts`, `${stem}.d.cts`);
   } else {
     candidatesToTry.push(
@@ -524,6 +524,7 @@ async function parseDeclarationFileInternal(
   const classesMap = new Map<string, ExportedClass>();
   const valuesMap = new Map<string, ExportedValue>();
   const localSymbols = new Map<string, LocalSymbolInfo>();
+  const localImports = new Map<string, { moduleSpecifier: string; importedName: string }>();
   const localTypeNames = new Set<string>();
   const exportedTypeNames = new Set<string>();
   const isModule = ts.isExternalModule(sourceFile);
@@ -769,7 +770,120 @@ async function parseDeclarationFileInternal(
         });
       }
     }
+
+    // 3d. Default and named value imports: import foo from './mod', import { a as b } from './mod'
+    else if (
+      ts.isImportDeclaration(statement) &&
+      statement.importClause &&
+      !statement.importClause.isTypeOnly &&
+      ts.isStringLiteral(statement.moduleSpecifier)
+    ) {
+      const moduleSpecifier = statement.moduleSpecifier.text.trim();
+      if (statement.importClause.name) {
+        localImports.set(statement.importClause.name.getText(sourceFile), {
+          moduleSpecifier,
+          importedName: 'default',
+        });
+      }
+      if (
+        statement.importClause.namedBindings &&
+        ts.isNamedImports(statement.importClause.namedBindings)
+      ) {
+        for (const specifier of statement.importClause.namedBindings.elements) {
+          if (!specifier.isTypeOnly) {
+            localImports.set(specifier.name.getText(sourceFile), {
+              moduleSpecifier,
+              importedName: (specifier.propertyName || specifier.name).getText(sourceFile),
+            });
+          }
+        }
+      }
+    }
+
+    // 3e. CommonJS import-equals: import foo = require('./mod')
+    else if (
+      ts.isImportEqualsDeclaration(statement) &&
+      !statement.isTypeOnly &&
+      ts.isExternalModuleReference(statement.moduleReference) &&
+      ts.isStringLiteral(statement.moduleReference.expression)
+    ) {
+      localImports.set(statement.name.getText(sourceFile), {
+        moduleSpecifier: statement.moduleReference.expression.text.trim(),
+        importedName: 'default',
+      });
+    }
   }
+
+  const importedModuleCache = new Map<string, DeclarationParseResult>();
+  const resolveImportedDeclaration = async (
+    localName: string,
+    exportedName: string,
+    overrideDescription?: string
+  ): Promise<boolean> => {
+    const imp = localImports.get(localName);
+    if (!imp) {
+      return false;
+    }
+    const resolvedTarget = resolveRelativeDeclarationPath(canonicalPath, imp.moduleSpecifier, packagePath);
+    if (!resolvedTarget) {
+      return false;
+    }
+    let targetResult = importedModuleCache.get(resolvedTarget);
+    if (!targetResult) {
+      const internal = await parseDeclarationFileInternal(
+        resolvedTarget,
+        packagePath,
+        activeStack,
+        fileCache,
+        options,
+        depth + 1,
+        entryVisitedFiles
+      );
+      if (internal.hasCycle) encounteredCycle = true;
+      if (internal.hitLimit) encounteredLimit = true;
+      targetResult = internal.result;
+      importedModuleCache.set(resolvedTarget, targetResult);
+      filesAnalyzed += targetResult.filesAnalyzed;
+      warnings.push(...targetResult.warnings);
+    }
+
+    const matchedFn = targetResult.functions.find((e) => e.exportName === imp.importedName);
+    if (matchedFn) {
+      addFunction({
+        ...matchedFn,
+        symbolId: makeSymbolId(entryPoint, exportedName),
+        exportName: exportedName,
+        entryPoint,
+        ...(overrideDescription || matchedFn.description
+          ? { description: overrideDescription || matchedFn.description }
+          : {}),
+      });
+      return true;
+    }
+    const matchedCls = targetResult.classes.find((e) => e.exportName === imp.importedName);
+    if (matchedCls) {
+      addClass(rebindClassSymbolId(matchedCls, entryPoint, exportedName));
+      return true;
+    }
+    const matchedVal = targetResult.values.find((e) => e.exportName === imp.importedName);
+    if (matchedVal) {
+      addValue({
+        ...matchedVal,
+        symbolId: makeSymbolId(entryPoint, exportedName),
+        exportName: exportedName,
+        entryPoint,
+        ...(overrideDescription || matchedVal.description
+          ? { description: overrideDescription || matchedVal.description }
+          : {}),
+      });
+      return true;
+    }
+    if (targetResult.exportedTypeNames?.has(imp.importedName)) {
+      exportedTypeNames.add(exportedName);
+      return true;
+    }
+    return false;
+  };
 
   // Second pass: handle export clauses, re-exports, and export assignments
   for (const statement of sourceFile.statements) {
@@ -952,6 +1066,8 @@ async function parseDeclarationFileInternal(
             });
           } else if (localTypeNames.has(localName)) {
             exportedTypeNames.add(exportedName);
+          } else if (await resolveImportedDeclaration(localName, exportedName)) {
+            // Resolved via local import declaration
           } else {
             addValue({
               symbolId: makeSymbolId(entryPoint, exportedName),

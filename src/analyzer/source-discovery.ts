@@ -243,7 +243,7 @@ function hasPairedEsmDeclaration(
 
 /**
  * Picks a runtime target from an exports condition value.
- * Prefers `node`, `require`, `import`, `default` (explicitly skipping `types` and custom source keys).
+ * Prefers `node`, `import`, `require`, `default` (explicitly skipping `types` and custom source keys).
  */
 function pickRuntimeTarget(value: unknown): string | null {
   if (typeof value === 'string') {
@@ -261,7 +261,7 @@ function pickRuntimeTarget(value: unknown): string | null {
   }
 
   const obj = value as Record<string, unknown>;
-  const priorityKeys = ['node', 'require', 'import', 'default'];
+  const priorityKeys = ['node', 'import', 'require', 'default'];
   for (const key of priorityKeys) {
     if (key in obj) {
       const picked = pickRuntimeTarget(obj[key]);

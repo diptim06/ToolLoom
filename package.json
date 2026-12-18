@@ -36,7 +36,10 @@
   "scripts": {
     "vscode:prepublish": "npm run compile",
     "compile": "tsc -p ./",
-    "watch": "tsc -watch -p ./"
+    "watch": "tsc -watch -p ./",
+    "pretest": "npm run compile",
+    "test": "node --test test/*.test.js",
+    "test:compat": "npm run compile && node test/compatibility/matrix-25.js"
   },
   "devDependencies": {
     "@types/node": "^20.14.9",
@@ -44,7 +47,7 @@
     "@vscode/vsce": "^4.1.1"
   },
   "dependencies": {
-    "tar": "^7.5.23",
+    "tar": "^8.1.8",
     "typescript": "^5.5.2"
   }
 }
