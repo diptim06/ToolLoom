@@ -13,7 +13,9 @@ The Model Context Protocol (MCP) is an open standard that lets AI assistants dis
 ## Prerequisites
 
 - **Visual Studio Code** `^1.90.0`
-- **Node.js** available on your `PATH` (used to run the generated `node` stdio MCP server command)
+- **Node.js 20 or newer** available on your `PATH` (used to run the generated `node` stdio MCP server command). Node.js **22.13+** is recommended: Toolloom runs package code under the Node.js Permission Model, which is experimental (`--experimental-permission`) on Node 20 and stable (`--permission`) from Node 22.13 / 23.5. On older Node versions, packages fail to load with a clear error instead of running unrestricted.
+
+  Check your version with `node --version`. The `node` that matters is the one on the `PATH` your MCP client (Cursor, Claude Desktop) uses, which may differ from your terminal's.
 
 ## Installation (VSIX)
 
@@ -57,6 +59,7 @@ After converting one or more packages, Toolloom generates a standard `mcpServers
       "command": "node",
       "args": [
         "/path/to/extension/out/mcp/stdio-cli.js",
+        "--allow-partial",
         "--package",
         "is-number@7.0.0",
         "--package",
@@ -71,6 +74,16 @@ After converting one or more packages, Toolloom generates a standard `mcpServers
 
 - **Cursor:** Add the `toolloom` entry under `mcpServers` in your Cursor MCP configuration file (or paste the full JSON if starting fresh), then reload/restart the MCP server in Cursor settings.
 - **Claude Desktop:** Add the `toolloom` entry under `mcpServers` in your Claude Desktop configuration file (`claude_desktop_config.json`), then restart Claude Desktop.
+
+### Server options
+
+| Option | Description |
+| --- | --- |
+| `-p`, `--package <spec>` | Load an npm package (`name`, `name@version`, or `@scope/name@version`). Repeat for multiple packages. |
+| `--allow-partial` | Keep serving the packages that loaded if some fail at startup (for example a registry outage or an unpublished version). Failures are logged to `stderr`. If **no** package loads, the server still exits with an error. |
+| `-h`, `--help` | Show usage. |
+
+The generated config includes `--allow-partial`, because every package in it was already verified when you converted it. Remove the flag if you prefer the server to refuse to start unless every package loads.
 
 ## How It Works
 
@@ -100,6 +113,8 @@ Toolloom executes package tools in an isolated Node.js worker process (`out/mcp/
 
 - **Inspecting logs:** Open the **Toolloom** channel in VS Code's Output panel (`View` → `Output`, then select **Toolloom**), or click **View Details** / **Show Details** on Toolloom notifications.
 - **`node` not found in MCP client:** Ensure `node` is installed and available on the `PATH` used by Cursor or Claude Desktop.
+- **`Node.js Permission Model ... is not supported by this runtime`:** The `node` your MCP client runs is older than Node.js 20. Upgrade it (22.13+ recommended), or point the config's `command` at a newer `node` binary by its full path.
+- **Some tools are missing after a restart:** With `--allow-partial`, a package that fails to load at startup is skipped while the rest keep working. Look for `Failed to load package` in your MCP client's server logs (`stderr`).
 - **Package produces 0 tools or warnings:** Packages that only export classes, types, or non-callable constants will not generate standalone function tools. Check the **Toolloom** Output Channel for `MISSING_ENTRY_POINT` or parser warnings.
 - **Cancellation or stuck state:** Click **Cancel** on the progress notification to abort verification and clean up temporary workspaces.
 

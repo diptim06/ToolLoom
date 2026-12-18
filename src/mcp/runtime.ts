@@ -400,7 +400,7 @@ export function selectExecutionRuntime(
   if (!capabilities.permissionModelSupported) {
     throw new Error(
       `Node.js Permission Model (--permission / --experimental-permission) is not supported by this runtime (${process.version}). ` +
-        'Upgrade to a Node.js version with Permission Model support, or explicitly configure "fault-isolated" mode (less secure: no filesystem or child-process restrictions).'
+        'Upgrade to Node.js 20 or newer (22.13+ recommended), or explicitly configure "fault-isolated" mode (less secure: no filesystem or child-process restrictions).'
     );
   }
 
