@@ -77,6 +77,17 @@ function extractCallableExport(mod: unknown, exportName: string): unknown {
     return (mod as Record<string, unknown>)[exportName];
   }
 
+  if (
+    mod &&
+    typeof mod === 'object' &&
+    'default' in mod &&
+    (mod as Record<string, unknown>).default &&
+    typeof (mod as Record<string, unknown>).default === 'object' &&
+    exportName in ((mod as Record<string, unknown>).default as Record<string, unknown>)
+  ) {
+    return ((mod as Record<string, unknown>).default as Record<string, unknown>)[exportName];
+  }
+
   return undefined;
 }
 

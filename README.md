@@ -4,7 +4,7 @@
 
 Toolloom is a VS Code extension that converts **npm packages** into [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) servers so AI coding assistants (such as Cursor and Claude Desktop) can call library functions directly as structured tools.
 
-> **Current scope:** Toolloom currently supports **npm packages only**.
+> **Preview:** Toolloom is in early preview and currently supports **npm packages only**. See [Supported Features & Limitations](#supported-features--limitations) and the [changelog](CHANGELOG.md).
 
 ## What is MCP?
 
@@ -12,18 +12,30 @@ The Model Context Protocol (MCP) is an open standard that lets AI assistants dis
 
 ## Prerequisites
 
-- **Visual Studio Code** `^1.90.0`
-- **Node.js** available on your `PATH` (used to run the generated `node` stdio MCP server command)
+- **Visual Studio Code** `1.101` or newer (or a VS Code-based editor such as Cursor)
+- **Node.js 20 or newer** available on your `PATH` (used to run the generated `node` stdio MCP server command). Node.js **22.13+** is recommended: Toolloom runs package code under the Node.js Permission Model, which is experimental (`--experimental-permission`) on Node 20 and stable (`--permission`) from Node 22.13 / 23.5. On older Node versions, packages fail to load with a clear error instead of running unrestricted.
 
-## Installation (VSIX)
+  Check your version with `node --version`. The `node` that matters is the one on the `PATH` your MCP client (Cursor, Claude Desktop) uses, which may differ from your terminal's.
 
-Install the packaged `.vsix` using the VS Code CLI:
+## Installation
+
+### From the Visual Studio Marketplace
+
+Open the **Extensions** view (`Cmd+Shift+X` / `Ctrl+Shift+X`), search for **Toolloom**, and click **Install**. Or from the command line:
+
+```bash
+code --install-extension DiptiMishra.toolloom
+```
+
+### From a VSIX file
+
+Install a packaged `.vsix` using the VS Code CLI:
 
 ```bash
 code --install-extension toolloom-0.0.1.vsix
 ```
 
-Or in VS Code: open the **Extensions** view (`Cmd+Shift+X` / `Ctrl+Shift+X`), click the `...` menu, select **Install from VSIX...**, and choose `toolloom-0.0.1.vsix`.
+Or in VS Code: open the **Extensions** view, click the `...` menu, select **Install from VSIX...**, and choose the `.vsix` file.
 
 ## Usage
 
@@ -57,6 +69,7 @@ After converting one or more packages, Toolloom generates a standard `mcpServers
       "command": "node",
       "args": [
         "/path/to/extension/out/mcp/stdio-cli.js",
+        "--allow-partial",
         "--package",
         "is-number@7.0.0",
         "--package",
@@ -72,6 +85,16 @@ After converting one or more packages, Toolloom generates a standard `mcpServers
 - **Cursor:** Add the `toolloom` entry under `mcpServers` in your Cursor MCP configuration file (or paste the full JSON if starting fresh), then reload/restart the MCP server in Cursor settings.
 - **Claude Desktop:** Add the `toolloom` entry under `mcpServers` in your Claude Desktop configuration file (`claude_desktop_config.json`), then restart Claude Desktop.
 
+### Server options
+
+| Option | Description |
+| --- | --- |
+| `-p`, `--package <spec>` | Load an npm package (`name`, `name@version`, or `@scope/name@version`). Repeat for multiple packages. |
+| `--allow-partial` | Keep serving the packages that loaded if some fail at startup (for example a registry outage or an unpublished version). Failures are logged to `stderr`. If **no** package loads, the server still exits with an error. |
+| `-h`, `--help` | Show usage. |
+
+The generated config includes `--allow-partial`, because every package in it was already verified when you converted it. Remove the flag if you prefer the server to refuse to start unless every package loads.
+
 ## How It Works
 
 Toolloom runs a deterministic local pipeline:
@@ -84,17 +107,24 @@ Toolloom runs a deterministic local pipeline:
 ## Supported Features & Limitations
 
 - **Supported package formats:** CommonJS (CJS) and ES Modules (ESM), conditional `exports` (preferring valid ESM pairs with CJS fallback), subpath and wildcard exports, TypeScript declarations, and JSDoc optional parameters (`[param]`, `[param=default]`).
+- **Wrapped exports:** Packages that build their exports inside a wrapper function and assign them at the end (for example `lodash`) currently produce no tools, and the extension rejects them when you convert them.
 - **Functions only:** Only **callable top-level functions** are exposed as MCP tools. Exported classes, namespaces, and non-callable values are analyzed internally but are **not** exposed as standalone MCP tools.
 - **Standalone CLI startup:** When your MCP client launches `out/mcp/stdio-cli.js`, the server loads the configured `--package` arguments on startup (requiring `node` on `PATH` and npm registry access if packages need to be fetched).
 
 ## Security Model
 
-Toolloom reports its execution mode as `permission-restricted`, which **is not an OS-level sandbox**. Invoked package functions execute in a Node.js worker process (`out/mcp/worker.js`) with timeout and lifecycle management, not hardware/OS containerization. Only convert and run npm packages you trust.
+Toolloom executes package tools in an isolated Node.js worker process (`out/mcp/worker.js`) using `permission-restricted` mode (Node.js Permission Model), which **is not an OS-level sandbox**. By default, Toolloom requires Permission Model support and will fail with an error rather than silently downgrading to unrestricted `fault-isolated` execution.
+
+- **What is restricted:** Filesystem reads are limited to the worker script and extracted package directory; filesystem writes, `child_process` spawning, `worker_threads`, FFI, and WASI are denied; `process.env` is stripped to `NODE_ENV=production`; V8 heap (`128 MB`) and execution timeouts (`10s`) are enforced.
+- **What is NOT restricted:** **Network access is NOT blocked** (`fetch`, `http`, `net`, and `dns` remain available to executed package code). Native addons and OS-level `npm install` disk quotas are not enforced by Node's Permission Model.
+- **Untrusted packages:** Because executed package code can still make outbound or local network requests, **only convert and run npm packages you trust**. OS-level network/container isolation is outside v0.0.1 scope.
 
 ## Troubleshooting
 
 - **Inspecting logs:** Open the **Toolloom** channel in VS Code's Output panel (`View` → `Output`, then select **Toolloom**), or click **View Details** / **Show Details** on Toolloom notifications.
 - **`node` not found in MCP client:** Ensure `node` is installed and available on the `PATH` used by Cursor or Claude Desktop.
+- **`Node.js Permission Model ... is not supported by this runtime`:** The `node` your MCP client runs is older than Node.js 20. Upgrade it (22.13+ recommended), or point the config's `command` at a newer `node` binary by its full path.
+- **Some tools are missing after a restart:** With `--allow-partial`, a package that fails to load at startup is skipped while the rest keep working. Look for `Failed to load package` in your MCP client's server logs (`stderr`).
 - **Package produces 0 tools or warnings:** Packages that only export classes, types, or non-callable constants will not generate standalone function tools. Check the **Toolloom** Output Channel for `MISSING_ENTRY_POINT` or parser warnings.
 - **Cancellation or stuck state:** Click **Cancel** on the progress notification to abort verification and clean up temporary workspaces.
 
@@ -111,5 +141,13 @@ Toolloom reports its execution mode as `permission-restricted`, which **is not a
 3. Press `F5` in VS Code to launch the Extension Development Host.
 4. Run tests:
    ```bash
-   node --test test/*.test.js
+   npm test
+   ```
+5. Run the real-world compatibility matrix (requires npm registry access):
+   ```bash
+   npm run test:compat
+   ```
+6. Package the extension:
+   ```bash
+   npx vsce package
    ```

@@ -38,6 +38,8 @@ export interface ToolloomOrchestratorOptions {
   resolvePackage?: PackageResolverFn;
   analyzePackage?: PackageAnalyzerFn;
   installDependencies?: DependencyInstallerFn;
+  /** Default timeout in ms for production dependency installation. */
+  installTimeoutMs?: number;
 }
 
 export interface LoadPackageOptions {
@@ -51,6 +53,8 @@ export interface LoadPackageOptions {
   forceReload?: boolean;
   /** Execution runtime mode used for security status reporting. Defaults to 'auto'. */
   runtimeMode?: ExecutionRuntimeMode;
+  /** Optional override for dependency installation timeout in milliseconds. */
+  installTimeoutMs?: number;
 }
 
 export interface LoadedPackageRecord {
@@ -74,6 +78,7 @@ export class ToolloomOrchestrator {
   private readonly resolvePackageFn: PackageResolverFn;
   private readonly analyzePackageFn: PackageAnalyzerFn;
   private readonly installDependenciesFn: DependencyInstallerFn;
+  private readonly defaultInstallTimeoutMs?: number;
   private readonly loadedPackages = new Map<string, LoadedPackageRecord>();
 
   constructor(options: ToolloomOrchestratorOptions = {}) {
@@ -82,6 +87,7 @@ export class ToolloomOrchestrator {
     this.resolvePackageFn = options.resolvePackage ?? resolveAndDownloadPackage;
     this.analyzePackageFn = options.analyzePackage ?? analyzePackage;
     this.installDependenciesFn = options.installDependencies ?? installProductionDependencies;
+    this.defaultInstallTimeoutMs = options.installTimeoutMs;
   }
 
   getWorkspaceManager(): WorkspaceManager {
@@ -153,6 +159,7 @@ export class ToolloomOrchestrator {
       options.onProgress?.(`Checking runtime dependencies for "${packageInfo.name}@${packageInfo.version}"...`);
       const dependencyInstall = await this.installDependenciesFn(packageInfo.packagePath, {
         signal: options.signal,
+        timeoutMs: options.installTimeoutMs ?? this.defaultInstallTimeoutMs,
       });
 
       if (dependencyInstall.status === 'failed') {

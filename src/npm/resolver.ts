@@ -5,7 +5,7 @@ import {
   parsePackageSpec,
   resolvePackageVersion,
 } from './registry';
-import { downloadTarball } from './downloader';
+import { downloadTarball, verifyTarballIntegrity } from './downloader';
 import { extractTarball } from './extractor';
 import { ResolvedPackageInfo, SafetyLimits, DEFAULT_SAFETY_LIMITS } from './types';
 
@@ -60,10 +60,11 @@ export async function resolveAndDownloadPackage(
     onProgress?.('Creating isolated temporary workspace...');
     tempWorkspacePath = await workspaceManager.createTempWorkspace();
 
-    // Step 4: Download tarball
+    // Step 4: Download tarball and verify integrity
     onProgress?.(`Downloading ${packument.name}@${version} tarball...`);
     const tarballFile = path.join(tempWorkspacePath, 'package.tgz');
     await downloadTarball(tarballUrl, tarballFile, signal, limits);
+    await verifyTarballIntegrity(tarballFile, versionData.dist || {});
 
     // Step 5: Extract archive
     onProgress?.('Extracting package archive safely...');

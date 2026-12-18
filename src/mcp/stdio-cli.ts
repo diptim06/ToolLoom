@@ -128,6 +128,7 @@ export async function runStdioCli(
   };
 
   // Load all requested packages before accepting MCP requests
+  const failedPackages: string[] = [];
   for (const pkgSpec of cliOptions.packages) {
     try {
       logError(`Loading package "${pkgSpec}"...`);
@@ -144,12 +145,27 @@ export async function runStdioCli(
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
       logError(`Failed to load package "${pkgSpec}": ${message}`);
+      failedPackages.push(pkgSpec);
       if (!cliOptions.allowPartial) {
         await orchestrator.dispose();
         exit(1);
         return;
       }
     }
+  }
+
+  if (failedPackages.length > 0) {
+    // Only reachable with --allow-partial.
+    if (failedPackages.length === cliOptions.packages.length) {
+      logError('No packages could be loaded; refusing to start an MCP server with no tools.');
+      await orchestrator.dispose();
+      exit(1);
+      return;
+    }
+    logError(
+      `Continuing without ${failedPackages.length} package(s) because --allow-partial is set: ` +
+        failedPackages.join(', ')
+    );
   }
 
   // Register lifecycle signal and EOF cleanup handlers

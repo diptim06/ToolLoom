@@ -402,6 +402,47 @@ function rebindClassSymbolId(cls: ExportedClass, entryPoint: string, exportName:
   };
 }
 
+function extractRequireSpecifier(expr: ts.Expression): { specifier: string; wrapped: boolean } | null {
+  if (
+    ts.isCallExpression(expr) &&
+    ts.isIdentifier(expr.expression) &&
+    expr.expression.text === 'require' &&
+    expr.arguments.length > 0
+  ) {
+    const first = expr.arguments[0];
+    if (ts.isStringLiteral(first) || ts.isNoSubstitutionTemplateLiteral(first)) {
+      return { specifier: first.text.trim(), wrapped: false };
+    }
+  }
+  if (ts.isCallExpression(expr) && expr.arguments.length === 1) {
+    const inner = extractRequireSpecifier(expr.arguments[0]);
+    if (inner) {
+      return { specifier: inner.specifier, wrapped: true };
+    }
+  }
+  return null;
+}
+
+function unwrapAssignmentRhs(expr: ts.Expression): ts.Expression {
+  let curr = expr;
+  while (
+    ts.isBinaryExpression(curr) &&
+    curr.operatorToken.kind === ts.SyntaxKind.EqualsToken
+  ) {
+    curr = curr.right;
+  }
+  return curr;
+}
+
+function isExportsDefaultExpr(expr: ts.Expression): boolean {
+  return (
+    ts.isPropertyAccessExpression(expr) &&
+    ts.isIdentifier(expr.expression) &&
+    expr.expression.text === 'exports' &&
+    expr.name.text === 'default'
+  );
+}
+
 /**
  * Tests whether an expression is `module.exports` or `module['exports']`.
  */
@@ -538,6 +579,13 @@ async function parseSourceFileInternal(
   const valuesMap = new Map<string, ExportedValue>();
   const warnings: AnalysisWarning[] = [];
   const localSymbols = new Map<string, LocalSourceSymbol>();
+  const localImports = new Map<string, { moduleSpecifier: string; importedName: string }>();
+  const localNamespaceRequires = new Map<string, string>();
+  const localObjectBags = new Map<
+    string,
+    Map<string, { expr: ts.Expression; doc?: string; docNode?: ts.Node }>
+  >();
+  let exportsDefaultIdentifier: string | null = null;
   const formattedPath = formatFilePath(canonicalPath, packagePath);
   const source: AnalysisSource = 'source-ast';
   let filesAnalyzed = 1;
@@ -866,6 +914,51 @@ async function parseSourceFileInternal(
             }
           } else {
             const typeText = decl.type ? decl.type.getText(sourceFile).trim() : undefined;
+            // Record `const foo = require('./mod')` or Babel `_interopRequireDefault(require('./mod'))`
+            const reqInfo = decl.initializer ? extractRequireSpecifier(decl.initializer) : null;
+            if (reqInfo) {
+              if (reqInfo.wrapped) {
+                localNamespaceRequires.set(varName, reqInfo.specifier);
+              } else {
+                localImports.set(varName, {
+                  moduleSpecifier: reqInfo.specifier,
+                  importedName: 'default',
+                });
+              }
+            } else if (decl.initializer && ts.isObjectLiteralExpression(decl.initializer)) {
+              const bag = new Map<string, { expr: ts.Expression; doc?: string; docNode?: ts.Node }>();
+              for (const prop of decl.initializer.properties) {
+                if (ts.isShorthandPropertyAssignment(prop)) {
+                  bag.set(prop.name.text, { expr: prop.name, docNode: prop });
+                } else if (ts.isPropertyAssignment(prop)) {
+                  const propName =
+                    ts.isStringLiteral(prop.name) || ts.isNoSubstitutionTemplateLiteral(prop.name)
+                      ? prop.name.text.trim()
+                      : prop.name.getText(sourceFile).replace(/['"]/g, '').trim();
+                  const propDoc = extractJsDocInfo(prop, sourceFile).description;
+                  bag.set(propName, {
+                    expr: prop.initializer,
+                    ...(propDoc ? { doc: propDoc } : {}),
+                    docNode: prop,
+                  });
+                }
+              }
+              localObjectBags.set(varName, bag);
+            } else if (decl.initializer) {
+              const unwrapped = unwrapAssignmentRhs(decl.initializer);
+              if (ts.isIdentifier(unwrapped)) {
+                const existingBag = localObjectBags.get(unwrapped.text);
+                if (existingBag) {
+                  localObjectBags.set(varName, existingBag);
+                }
+                if (
+                  ts.isBinaryExpression(decl.initializer) &&
+                  isExportsDefaultExpr(decl.initializer.left)
+                ) {
+                  exportsDefaultIdentifier = unwrapped.text;
+                }
+              }
+            }
             const valRecord: ExportedValue = {
               symbolId,
               name: varName,
@@ -887,6 +980,32 @@ async function parseSourceFileInternal(
           const declDoc = extractJsDocInfo(decl, sourceFile);
           const description = declDoc.description || statementDoc.description;
 
+          if (
+            ts.isObjectBindingPattern(decl.name) &&
+            decl.initializer &&
+            ts.isCallExpression(decl.initializer) &&
+            ts.isIdentifier(decl.initializer.expression) &&
+            decl.initializer.expression.text === 'require' &&
+            decl.initializer.arguments.length > 0
+          ) {
+            const reqArg = decl.initializer.arguments[0];
+            if (ts.isStringLiteral(reqArg) || ts.isNoSubstitutionTemplateLiteral(reqArg)) {
+              const modSpec = reqArg.text.trim();
+              for (const elem of decl.name.elements) {
+                if (ts.isIdentifier(elem.name)) {
+                  const localBindingName = elem.name.text;
+                  const importedName = elem.propertyName
+                    ? elem.propertyName.getText(sourceFile)
+                    : localBindingName;
+                  localImports.set(localBindingName, {
+                    moduleSpecifier: modSpec,
+                    importedName,
+                  });
+                }
+              }
+            }
+          }
+
           for (const boundName of boundNames) {
             const valRecord: ExportedValue = {
               symbolId: makeSymbolId(entryPoint, boundName),
@@ -907,6 +1026,156 @@ async function parseSourceFileInternal(
       }
     }
   }
+
+  // 1b. Collect top-level property mutations on local object bags (e.g. `mustache.render = ...`)
+  // and `exports.default = validator` aliases.
+  for (const statement of sourceFile.statements) {
+    if (
+      ts.isExpressionStatement(statement) &&
+      ts.isBinaryExpression(statement.expression) &&
+      statement.expression.operatorToken.kind === ts.SyntaxKind.EqualsToken
+    ) {
+      const { left, right } = statement.expression;
+      if (isExportsDefaultExpr(left)) {
+        const unwrapped = unwrapAssignmentRhs(right);
+        if (ts.isIdentifier(unwrapped)) {
+          exportsDefaultIdentifier = unwrapped.text;
+        }
+      } else if (
+        ts.isPropertyAccessExpression(left) &&
+        ts.isIdentifier(left.expression)
+      ) {
+        const bag = localObjectBags.get(left.expression.text);
+        if (bag) {
+          const propDoc = extractJsDocInfo(statement, sourceFile).description;
+          bag.set(left.name.text, {
+            expr: right,
+            ...(propDoc ? { doc: propDoc } : {}),
+            docNode: statement,
+          });
+        }
+      }
+    }
+  }
+
+  const importedSourceCache = new Map<string, SourceParseResult>();
+  const resolveModuleTargetExport = async (
+    moduleSpecifier: string,
+    importedName: string,
+    exportedName: string,
+    overrideDescription?: string
+  ): Promise<boolean> => {
+    const resolvedTarget = resolveRelativeSourcePath(canonicalPath, moduleSpecifier, packagePath);
+    if (!resolvedTarget) {
+      return false;
+    }
+    let targetResult = importedSourceCache.get(resolvedTarget);
+    if (!targetResult) {
+      const reExported = await parseSourceFileInternal(
+        resolvedTarget,
+        packagePath,
+        activeStack,
+        fileCache,
+        options,
+        depth + 1
+      );
+      if (reExported.hasCycle) {
+        encounteredCycle = true;
+      }
+      targetResult = reExported.result;
+      importedSourceCache.set(resolvedTarget, targetResult);
+      filesAnalyzed += targetResult.filesAnalyzed;
+      warnings.push(...targetResult.warnings);
+    }
+
+    const matchedFn = targetResult.functions.find((e) => e.exportName === importedName);
+    if (matchedFn) {
+      addFunction({
+        ...matchedFn,
+        symbolId: makeSymbolId(entryPoint, exportedName),
+        exportName: exportedName,
+        entryPoint,
+        ...(overrideDescription || matchedFn.description
+          ? { description: overrideDescription || matchedFn.description }
+          : {}),
+      });
+      return true;
+    }
+    const matchedCls = targetResult.classes.find((e) => e.exportName === importedName);
+    if (matchedCls) {
+      const rebound = rebindClassSymbolId(matchedCls, entryPoint, exportedName);
+      addClass({
+        ...rebound,
+        ...(overrideDescription || matchedCls.description
+          ? { description: overrideDescription || matchedCls.description }
+          : {}),
+      });
+      return true;
+    }
+    const matchedVal = targetResult.values.find((e) => e.exportName === importedName);
+    if (matchedVal) {
+      addValue({
+        ...matchedVal,
+        symbolId: makeSymbolId(entryPoint, exportedName),
+        exportName: exportedName,
+        entryPoint,
+        ...(overrideDescription || matchedVal.description
+          ? { description: overrideDescription || matchedVal.description }
+          : {}),
+      });
+      return true;
+    }
+    return false;
+  };
+  const resolveImportedSource = async (
+    localName: string,
+    exportedName: string,
+    overrideDescription?: string
+  ): Promise<boolean> => {
+    const imp = localImports.get(localName);
+    if (!imp) {
+      return false;
+    }
+    return resolveModuleTargetExport(
+      imp.moduleSpecifier,
+      imp.importedName,
+      exportedName,
+      overrideDescription
+    );
+  };
+
+  const expandObjectBag = async (
+    bag: Map<string, { expr: ts.Expression; doc?: string; docNode?: ts.Node }>
+  ): Promise<void> => {
+    for (const [propName, entry] of bag.entries()) {
+      const expr = entry.expr;
+      if (ts.isPropertyAccessExpression(expr) && ts.isIdentifier(expr.expression)) {
+        const modSpec = localNamespaceRequires.get(expr.expression.text);
+        if (modSpec) {
+          const resolved = await resolveModuleTargetExport(
+            modSpec,
+            expr.name.text,
+            propName,
+            entry.doc
+          );
+          if (resolved) {
+            continue;
+          }
+        }
+      }
+      if (ts.isIdentifier(expr)) {
+        const localInfo = localSymbols.get(expr.text);
+        if (localInfo && localInfo.kind !== 'value') {
+          addLocalSymbolAsExport(localInfo, propName, entry.doc);
+          continue;
+        }
+        if (await resolveImportedSource(expr.text, propName, entry.doc)) {
+          continue;
+        }
+      }
+      addExpressionExport(propName, expr, entry.doc, 'inferred', entry.docNode);
+    }
+  };
 
   // 2. Second pass: Named export clauses, re-exports, export default, and CommonJS module.exports
   for (const statement of sourceFile.statements) {
@@ -1027,7 +1296,11 @@ async function parseSourceFileInternal(
           const exportedName = specifier.name.getText(sourceFile);
           const localInfo = localSymbols.get(localName);
 
-          if (localInfo) {
+          if (localInfo && localInfo.kind !== 'value') {
+            addLocalSymbolAsExport(localInfo, exportedName);
+          } else if (await resolveImportedSource(localName, exportedName)) {
+            // Resolved via local require/import
+          } else if (localInfo) {
             addLocalSymbolAsExport(localInfo, exportedName);
           } else {
             addValue({
@@ -1047,6 +1320,13 @@ async function parseSourceFileInternal(
     // 2.2 ES export default <expression>
     else if (ts.isExportAssignment(statement)) {
       const { description } = extractJsDocInfo(statement, sourceFile);
+      if (ts.isIdentifier(statement.expression)) {
+        const bag = localObjectBags.get(statement.expression.text);
+        if (bag) {
+          await expandObjectBag(bag);
+          continue;
+        }
+      }
       addExpressionExport('default', statement.expression, description, 'uncertain', statement);
     }
 
@@ -1113,7 +1393,11 @@ async function parseSourceFileInternal(
             if (ts.isShorthandPropertyAssignment(prop)) {
               const propName = prop.name.text;
               const localInfo = localSymbols.get(propName);
-              if (localInfo) {
+              if (localInfo && localInfo.kind !== 'value') {
+                addLocalSymbolAsExport(localInfo, propName);
+              } else if (await resolveImportedSource(propName, propName)) {
+                // Resolved via local require/import
+              } else if (localInfo) {
                 addLocalSymbolAsExport(localInfo, propName);
               } else {
                 addValue({
@@ -1137,6 +1421,14 @@ async function parseSourceFileInternal(
                 propName = prop.name.getText(sourceFile).replace(/['"]/g, '').trim();
               }
               const propDoc = extractJsDocInfo(prop, sourceFile).description;
+              if (
+                ts.isIdentifier(prop.initializer) &&
+                localSymbols.get(prop.initializer.text)?.kind !== 'function' &&
+                localSymbols.get(prop.initializer.text)?.kind !== 'class' &&
+                (await resolveImportedSource(prop.initializer.text, propName, propDoc))
+              ) {
+                continue;
+              }
               addExpressionExport(propName, prop.initializer, propDoc, 'inferred', prop);
             }
           }
@@ -1146,7 +1438,19 @@ async function parseSourceFileInternal(
           ts.isClassExpression(right) ||
           ts.isIdentifier(right)
         ) {
+          if (ts.isIdentifier(right)) {
+            const bag = localObjectBags.get(right.text);
+            if (bag) {
+              await expandObjectBag(bag);
+              continue;
+            }
+          }
           addExpressionExport('default', right, statementDoc, 'inferred', statement);
+        } else if (isExportsDefaultExpr(right) && exportsDefaultIdentifier) {
+          const bag = localObjectBags.get(exportsDefaultIdentifier);
+          if (bag) {
+            await expandObjectBag(bag);
+          }
         }
       }
       // Pattern B: exports.foo = ... / module.exports.foo = ...
@@ -1154,6 +1458,14 @@ async function parseSourceFileInternal(
         const exportName = getCommonJsExportTargetName(left);
         if (exportName) {
           const propDoc = statementDoc || extractJsDocInfo(expr, sourceFile).description;
+          if (
+            ts.isIdentifier(right) &&
+            localSymbols.get(right.text)?.kind !== 'function' &&
+            localSymbols.get(right.text)?.kind !== 'class' &&
+            (await resolveImportedSource(right.text, exportName, propDoc))
+          ) {
+            continue;
+          }
           addExpressionExport(exportName, right, propDoc, 'inferred', statement);
         }
       }

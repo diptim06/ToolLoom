@@ -1,7 +1,7 @@
 {
   "name": "toolloom",
   "displayName": "Toolloom",
-  "description": "Convert existing libraries into AI-ready MCP tools.",
+  "description": "Convert npm packages into AI-ready MCP tools for Claude, Cursor, and other MCP clients.",
   "version": "0.0.1",
   "publisher": "DiptiMishra",
   "license": "Apache-2.0",
@@ -9,12 +9,29 @@
     "type": "git",
     "url": "https://github.com/diptim06/ToolLoom"
   },
+  "bugs": {
+    "url": "https://github.com/diptim06/ToolLoom/issues"
+  },
+  "homepage": "https://github.com/diptim06/ToolLoom#readme",
   "engines": {
-    "vscode": "^1.90.0"
+    "vscode": "^1.101.0"
   },
   "categories": [
+    "AI",
     "Other"
   ],
+  "keywords": [
+    "mcp",
+    "model context protocol",
+    "npm",
+    "ai",
+    "tools",
+    "claude",
+    "cursor",
+    "agents",
+    "llm"
+  ],
+  "preview": true,
   "activationEvents": [],
   "main": "./out/extension.js",
   "contributes": {
@@ -36,7 +53,10 @@
   "scripts": {
     "vscode:prepublish": "npm run compile",
     "compile": "tsc -p ./",
-    "watch": "tsc -watch -p ./"
+    "watch": "tsc -watch -p ./",
+    "pretest": "npm run compile",
+    "test": "node --test test/*.test.js",
+    "test:compat": "npm run compile && node test/compatibility/matrix-25.js"
   },
   "devDependencies": {
     "@types/node": "^20.14.9",
@@ -44,7 +64,7 @@
     "@vscode/vsce": "^4.1.1"
   },
   "dependencies": {
-    "tar": "^7.5.23",
+    "tar": "^8.1.8",
     "typescript": "^5.5.2"
   }
 }

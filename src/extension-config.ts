@@ -84,12 +84,17 @@ export async function clearConfiguredPackages(store: PackageStateStore): Promise
 /**
  * Generates a standard MCP stdio server configuration for the configured packages
  * using the standalone `out/mcp/stdio-cli.js` entrypoint.
+ *
+ * `--allow-partial` is always passed: every configured package was already verified
+ * when it was added, so a later startup failure for one package (registry outage,
+ * unpublished version) should not take down the tools of all the others. The server
+ * still exits with an error if no package loads at all.
  */
 export function generateMcpConfig(
   cliEntrypointPath: string,
   packages: string[]
 ): McpServerConfigJson {
-  const args: string[] = [cliEntrypointPath];
+  const args: string[] = [cliEntrypointPath, '--allow-partial'];
   for (const pkg of packages) {
     args.push('--package', pkg);
   }

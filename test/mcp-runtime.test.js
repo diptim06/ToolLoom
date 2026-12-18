@@ -2,7 +2,12 @@ const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { ChildProcessExecutionRuntime, DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT_MS } = require('../out/mcp/runtime');
+const {
+  ChildProcessExecutionRuntime,
+  HardenedNodeExecutionRuntime,
+  selectExecutionRuntime,
+  DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT_MS,
+} = require('../out/mcp/runtime');
 
 function isPidAlive(pid) {
   try {
@@ -223,6 +228,33 @@ async function runTests() {
     assert.deepStrictEqual(JSON.parse(arrRes.content[0].text), [1, 'two', false]);
 
     console.log('PASS: result serialization (symbol, function, undefined, circular, object, array)');
+
+    // 7. selectExecutionRuntime must not silently fall back to fault-isolated
+    const unsupportedCaps = {
+      permissionModelSupported: false,
+      permissionFlag: null,
+      maxOldSpaceSizeSupported: true,
+    };
+    const supportedCaps = {
+      permissionModelSupported: true,
+      permissionFlag: '--permission',
+      maxOldSpaceSizeSupported: true,
+    };
+
+    assert.throws(
+      () => selectExecutionRuntime({ mode: 'auto' }, unsupportedCaps),
+      /Permission Model.*not supported/i
+    );
+    assert.throws(
+      () => selectExecutionRuntime({ mode: 'permission-restricted' }, unsupportedCaps),
+      /Permission Model.*not supported/i
+    );
+    const explicitFault = selectExecutionRuntime({ mode: 'fault-isolated' }, unsupportedCaps);
+    assert.strictEqual(explicitFault.securityStatus, 'fault-isolated');
+    const hardenedAuto = selectExecutionRuntime({ mode: 'auto' }, supportedCaps);
+    assert(hardenedAuto instanceof HardenedNodeExecutionRuntime);
+    assert.strictEqual(hardenedAuto.securityStatus, 'permission-restricted');
+    console.log('PASS: selectExecutionRuntime fails closed without Permission Model unless explicitly configured');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

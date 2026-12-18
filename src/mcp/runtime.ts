@@ -395,14 +395,14 @@ export function selectExecutionRuntime(
     return new ChildProcessExecutionRuntime(capabilities);
   }
 
-  if (mode === 'permission-restricted') {
-    return new HardenedNodeExecutionRuntime(capabilities);
+  // Both 'permission-restricted' and default ('auto') require the Node.js Permission Model.
+  // Never silently downgrade to unrestricted fault-isolated execution.
+  if (!capabilities.permissionModelSupported) {
+    throw new Error(
+      `Node.js Permission Model (--permission / --experimental-permission) is not supported by this runtime (${process.version}). ` +
+        'Upgrade to Node.js 20 or newer (22.13+ recommended), or explicitly configure "fault-isolated" mode (less secure: no filesystem or child-process restrictions).'
+    );
   }
 
-  // 'auto': use permission-restricted when supported, otherwise fall back to fault-isolated
-  if (capabilities.permissionModelSupported) {
-    return new HardenedNodeExecutionRuntime(capabilities);
-  }
-
-  return new ChildProcessExecutionRuntime(capabilities);
+  return new HardenedNodeExecutionRuntime(capabilities);
 }

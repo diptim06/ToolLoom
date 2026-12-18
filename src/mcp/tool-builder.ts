@@ -183,11 +183,21 @@ export function buildToolDefinition(
   const properties: Record<string, JsonSchemaProperty> = {};
   const required: string[] = [];
 
-  for (const param of fn.parameters) {
+  for (let i = 0; i < fn.parameters.length; i++) {
+    const param = fn.parameters[i];
     properties[param.name] = buildParameterSchema(param);
 
-    // Rest parameters accept zero or more arguments, so never mark them required.
-    if (!param.optional && !param.rest) {
+    const optionalInOverload = Boolean(
+      fn.overloads?.some(
+        (ov) =>
+          ov.parameters.length <= i ||
+          ov.parameters[i]?.optional ||
+          ov.parameters[i]?.rest
+      )
+    );
+
+    // Rest parameters and parameters omitted/optional in any overload are not required.
+    if (!param.optional && !param.rest && !optionalInOverload) {
       required.push(param.name);
     }
   }

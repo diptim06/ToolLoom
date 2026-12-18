@@ -2,7 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { spawn, spawnSync, ChildProcess } from 'child_process';
 
-export const DEFAULT_INSTALL_TIMEOUT_MS = 45_000;
+export const DEFAULT_INSTALL_TIMEOUT_MS = 90_000;
 export const MAX_OUTPUT_BYTES = 64 * 1024; // 64 KB
 export const DEFAULT_NPM_REGISTRY = 'https://registry.npmjs.org/';
 
@@ -216,6 +216,7 @@ export async function installProductionDependencies(
   const localNpmrcPath = path.join(packagePath, '.npmrc');
   const quarantineNpmrcPath = path.join(packagePath, '.npmrc.toolloom_quarantine');
   let quarantinedNpmrc = false;
+  let originalPackageJsonRaw: string | null = null;
 
   function restoreNpmrc(): void {
     if (quarantinedNpmrc) {
@@ -227,6 +228,17 @@ export async function installProductionDependencies(
         // ignore restore errors
       }
       quarantinedNpmrc = false;
+    }
+  }
+
+  function restorePackageJson(): void {
+    if (originalPackageJsonRaw !== null) {
+      try {
+        fs.writeFileSync(pkgJsonPath, originalPackageJsonRaw, 'utf8');
+      } catch {
+        // ignore restore errors
+      }
+      originalPackageJsonRaw = null;
     }
   }
 
@@ -312,10 +324,32 @@ export async function installProductionDependencies(
     }
   }
 
+  // 3b. Temporarily omit devDependencies from package.json so npm does not fetch
+  // the entire devDependencies idealTree from the registry when installing with --omit=dev.
+  const rawDevDeps = packageJson.devDependencies;
+  if (
+    rawDevDeps &&
+    typeof rawDevDeps === 'object' &&
+    !Array.isArray(rawDevDeps) &&
+    Object.keys(rawDevDeps).length > 0
+  ) {
+    try {
+      originalPackageJsonRaw = fs.readFileSync(pkgJsonPath, 'utf8');
+      const stripped = { ...packageJson };
+      delete stripped.devDependencies;
+      fs.writeFileSync(pkgJsonPath, JSON.stringify(stripped, null, 2), 'utf8');
+    } catch {
+      originalPackageJsonRaw = null;
+    }
+  }
+
   // 4. Prepare spawn execution parameters
   const npmCmd = options.npmExecutable || resolveNpmExecutable();
   const env = options.env ?? buildSanitizedNpmEnv();
-  const timeoutMs = options.timeoutMs ?? DEFAULT_INSTALL_TIMEOUT_MS;
+  const envTimeout = Number(process.env.TOOLLOOM_INSTALL_TIMEOUT_MS);
+  const timeoutMs =
+    options.timeoutMs ??
+    (Number.isFinite(envTimeout) && envTimeout > 0 ? envTimeout : DEFAULT_INSTALL_TIMEOUT_MS);
   const maxOutputBytes = options.maxOutputBytes ?? MAX_OUTPUT_BYTES;
   const envRegistry = options.env ? options.env.NPM_CONFIG_REGISTRY : process.env.NPM_CONFIG_REGISTRY;
   const registryUrl = options.registry || envRegistry || DEFAULT_NPM_REGISTRY;
@@ -360,8 +394,9 @@ export async function installProductionDependencies(
         options.signal.removeEventListener('abort', abortListener);
       }
 
-      // Restore package-local .npmrc if it was quarantined
+      // Restore package-local .npmrc and original package.json
       restoreNpmrc();
+      restorePackageJson();
 
       // On failure, timeout, or cancellation: remove partial node_modules
       if (result.status === 'failed') {
