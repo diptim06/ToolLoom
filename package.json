@@ -1,7 +1,7 @@
 {
   "name": "toolloom",
   "displayName": "Toolloom",
-  "description": "Convert existing libraries into AI-ready MCP tools.",
+  "description": "Convert npm packages into AI-ready MCP tools for Claude, Cursor, and other MCP clients.",
   "version": "0.0.1",
   "publisher": "DiptiMishra",
   "license": "Apache-2.0",
@@ -9,12 +9,29 @@
     "type": "git",
     "url": "https://github.com/diptim06/ToolLoom"
   },
+  "bugs": {
+    "url": "https://github.com/diptim06/ToolLoom/issues"
+  },
+  "homepage": "https://github.com/diptim06/ToolLoom#readme",
   "engines": {
-    "vscode": "^1.90.0"
+    "vscode": "^1.101.0"
   },
   "categories": [
+    "AI",
     "Other"
   ],
+  "keywords": [
+    "mcp",
+    "model context protocol",
+    "npm",
+    "ai",
+    "tools",
+    "claude",
+    "cursor",
+    "agents",
+    "llm"
+  ],
+  "preview": true,
   "activationEvents": [],
   "main": "./out/extension.js",
   "contributes": {

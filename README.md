@@ -4,7 +4,7 @@
 
 Toolloom is a VS Code extension that converts **npm packages** into [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) servers so AI coding assistants (such as Cursor and Claude Desktop) can call library functions directly as structured tools.
 
-> **Current scope:** Toolloom currently supports **npm packages only**.
+> **Preview:** Toolloom is in early preview and currently supports **npm packages only**. See [Supported Features & Limitations](#supported-features--limitations) and the [changelog](CHANGELOG.md).
 
 ## What is MCP?
 
@@ -12,20 +12,30 @@ The Model Context Protocol (MCP) is an open standard that lets AI assistants dis
 
 ## Prerequisites
 
-- **Visual Studio Code** `^1.90.0`
+- **Visual Studio Code** `1.101` or newer (or a VS Code-based editor such as Cursor)
 - **Node.js 20 or newer** available on your `PATH` (used to run the generated `node` stdio MCP server command). Node.js **22.13+** is recommended: Toolloom runs package code under the Node.js Permission Model, which is experimental (`--experimental-permission`) on Node 20 and stable (`--permission`) from Node 22.13 / 23.5. On older Node versions, packages fail to load with a clear error instead of running unrestricted.
 
   Check your version with `node --version`. The `node` that matters is the one on the `PATH` your MCP client (Cursor, Claude Desktop) uses, which may differ from your terminal's.
 
-## Installation (VSIX)
+## Installation
 
-Install the packaged `.vsix` using the VS Code CLI:
+### From the Visual Studio Marketplace
+
+Open the **Extensions** view (`Cmd+Shift+X` / `Ctrl+Shift+X`), search for **Toolloom**, and click **Install**. Or from the command line:
+
+```bash
+code --install-extension DiptiMishra.toolloom
+```
+
+### From a VSIX file
+
+Install a packaged `.vsix` using the VS Code CLI:
 
 ```bash
 code --install-extension toolloom-0.0.1.vsix
 ```
 
-Or in VS Code: open the **Extensions** view (`Cmd+Shift+X` / `Ctrl+Shift+X`), click the `...` menu, select **Install from VSIX...**, and choose `toolloom-0.0.1.vsix`.
+Or in VS Code: open the **Extensions** view, click the `...` menu, select **Install from VSIX...**, and choose the `.vsix` file.
 
 ## Usage
 
@@ -97,12 +107,12 @@ Toolloom runs a deterministic local pipeline:
 ## Supported Features & Limitations
 
 - **Supported package formats:** CommonJS (CJS) and ES Modules (ESM), conditional `exports` (preferring valid ESM pairs with CJS fallback), subpath and wildcard exports, TypeScript declarations, and JSDoc optional parameters (`[param]`, `[param=default]`).
+- **Wrapped exports:** Packages that build their exports inside a wrapper function and assign them at the end (for example `lodash`) currently produce no tools, and the extension rejects them when you convert them.
 - **Functions only:** Only **callable top-level functions** are exposed as MCP tools. Exported classes, namespaces, and non-callable values are analyzed internally but are **not** exposed as standalone MCP tools.
 - **Standalone CLI startup:** When your MCP client launches `out/mcp/stdio-cli.js`, the server loads the configured `--package` arguments on startup (requiring `node` on `PATH` and npm registry access if packages need to be fetched).
 
 ## Security Model
 
-Toolloom reports its execution mode as `permission-restricted`, which **is not an OS-level sandbox**. Invoked package functions execute in a Node.js worker process (`out/mcp/worker.js`) with timeout and lifecycle management, not hardware/OS containerization. Only convert and run npm packages you trust.
 Toolloom executes package tools in an isolated Node.js worker process (`out/mcp/worker.js`) using `permission-restricted` mode (Node.js Permission Model), which **is not an OS-level sandbox**. By default, Toolloom requires Permission Model support and will fail with an error rather than silently downgrading to unrestricted `fault-isolated` execution.
 
 - **What is restricted:** Filesystem reads are limited to the worker script and extracted package directory; filesystem writes, `child_process` spawning, `worker_threads`, FFI, and WASI are denied; `process.env` is stripped to `NODE_ENV=production`; V8 heap (`128 MB`) and execution timeouts (`10s`) are enforced.
